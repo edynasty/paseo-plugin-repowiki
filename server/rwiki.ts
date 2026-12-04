@@ -1,0 +1,1207 @@
+import type { ChildProcess } from "node:child_process";
+import * as crypto from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  execCommand,
+  spawnProcess,
+  terminateProcess,
+} from "@getpaseo/plugin/server";
+import {
+  PASEO_PROVIDER_TO_RWIKI,
+  repowikiSettingsSchema,
+  type RepoWikiSettingsValues,
+} from "../shared/settings";
+import type { WikiAction, WikiJobSnapshot } from "../shared/rpc";
+
+export interface ResolvedBinary {
+  available: boolean;
+  path: string;
+  version: string;
+}
+
+export interface ActiveJobRecord {
+  snapshot: WikiJobSnapshot;
+  child: ChildProcess | null;
+  redactions: string[];
+  effectiveRoot?: string;
+  language?: string;
+}
+
+const MAX_OUTPUT_CHARS = 24_000;
+
+export function getDefaultSettings(): RepoWikiSettingsValues {
+  return repowikiSettingsSchema.parse({});
+}
+
+function isWindows(): boolean {
+  return process.platform === "win32";
+}
+
+export function buildAugmentedEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const sep = isWindows() ? ";" : ":";
+  const pathKey = isWindows()
+    ? Object.keys(env).find((k) => k.toLowerCase() === "path") ?? "Path"
+    : "PATH";
+  const current = env[pathKey] ?? "";
+  const home = os.homedir();
+  const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+  const candidates = isWindows()
+    ? [path.join(localAppData, "rwiki"), path.join(home, "go", "bin")]
+    : [
+        path.join(home, ".local", "bin"),
+        path.join(home, "go", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+      ];
+  const parts = current ? current.split(sep) : [];
+  for (const dir of candidates) {
+    if (dir && !parts.includes(dir)) {
+      parts.push(dir);
+    }
+  }
+  env[pathKey] = parts.join(sep);
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+
+async function isExecutableFile(filePath: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile()) return false;
+    if (!isWindows()) {
+      await fs.access(filePath, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveRwikiBinary(
+  overridePath?: string,
+): Promise<ResolvedBinary> {
+  const binName = isWindows() ? "rwiki.exe" : "rwiki";
+  const home = os.homedir();
+  const trimmedOverride = (overridePath ?? "").trim();
+
+  const candidatePaths: string[] = [];
+  if (trimmedOverride) {
+    candidatePaths.push(trimmedOverride);
+  } else {
+    const env = buildAugmentedEnv();
+    const pathVal =
+      env[
+        isWindows()
+          ? Object.keys(env).find((k) => k.toLowerCase() === "path") ?? "Path"
+          : "PATH"
+      ] ?? "";
+    const sep = isWindows() ? ";" : ":";
+    for (const dir of pathVal.split(sep)) {
+      if (dir) {
+        candidatePaths.push(path.join(dir, binName));
+      }
+    }
+    candidatePaths.push(path.join(home, "go", "bin", binName));
+    if (isWindows()) {
+      const localAppData =
+        process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+      candidatePaths.push(path.join(localAppData, "rwiki", binName));
+    } else {
+      candidatePaths.push(
+        path.join(home, ".local", "bin", binName),
+        "/opt/homebrew/bin/rwiki",
+        "/usr/local/bin/rwiki",
+      );
+    }
+  }
+
+  const seen = new Set<string>();
+  for (const candidate of candidatePaths) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (!(await isExecutableFile(candidate))) continue;
+    try {
+      const { stdout } = await execCommand(candidate, ["version"], {
+        env: buildAugmentedEnv(),
+        timeout: 5_000,
+      });
+      const versionLine = stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
+      return {
+        available: true,
+        path: candidate,
+        version: versionLine || "rwiki",
+      };
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return {
+    available: false,
+    path: trimmedOverride || binName,
+    version: "",
+  };
+}
+
+export async function execRwiki(
+  binPath: string,
+  args: string[],
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    allowNonZero?: boolean;
+  } = {},
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  try {
+    const result = await execCommand(binPath, args, {
+      cwd: options.cwd,
+      env: options.env ?? buildAugmentedEnv(),
+      timeout: options.timeoutMs ?? 20_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return { stdout: result.stdout, stderr: result.stderr, exitCode: 0 };
+  } catch (err: unknown) {
+    const e = err as {
+      stdout?: string;
+      stderr?: string;
+      code?: number | string;
+      message?: string;
+    };
+    const stdout = typeof e.stdout === "string" ? e.stdout : "";
+    const stderr = typeof e.stderr === "string" ? e.stderr : e.message ?? String(err);
+    const exitCode = typeof e.code === "number" ? e.code : 1;
+    if (options.allowNonZero) {
+      return { stdout, stderr, exitCode };
+    }
+    throw new Error(stderr.trim() || stdout.trim() || `rwiki failed (exit ${exitCode})`);
+  }
+}
+
+export function parseJsonSafe<T>(raw: string): T | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    // rwiki sometimes prints a warning before JSON; attempt to parse from first '{' or '['
+    const objIdx = trimmed.indexOf("{");
+    const arrIdx = trimmed.indexOf("[");
+    const start =
+      objIdx === -1
+        ? arrIdx
+        : arrIdx === -1
+          ? objIdx
+          : Math.min(objIdx, arrIdx);
+    if (start > 0) {
+      try {
+        return JSON.parse(trimmed.slice(start)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+export function redactSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret && secret.length >= 6) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out;
+}
+
+function isValidEnvName(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+}
+
+function sanitizeProfileName(raw: string): string {
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9_-]/g, "-");
+  return cleaned || "paseo-default";
+}
+
+function yamlString(val: string): string {
+  return JSON.stringify(val);
+}
+
+const VALID_RWIKI_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+function normalizeRwikiEffort(raw: string): string {
+  const v = raw.trim().toLowerCase();
+  return VALID_RWIKI_EFFORTS.has(v) ? v : "";
+}
+
+export function resolveEffectiveAgentProfile(settings: RepoWikiSettingsValues): {
+  preset: string;
+  model: string;
+  profile: string;
+  reasoningEffort: string;
+} | null {
+  if (settings.executorMode === "paseo") {
+    const providerKey = settings.paseoProvider.trim().toLowerCase();
+    const mapping = PASEO_PROVIDER_TO_RWIKI[providerKey];
+    if (!mapping) {
+      return null;
+    }
+    return {
+      preset: mapping.rwikiPreset,
+      model: mapping.supportsModel ? settings.paseoModel.trim() : "",
+      profile: "",
+      reasoningEffort: mapping.supportsReasoning
+        ? normalizeRwikiEffort(settings.paseoReasoningEffort)
+        : "",
+    };
+  }
+  if (settings.executorMode === "agent") {
+    const mapping = PASEO_PROVIDER_TO_RWIKI[settings.agentPreset];
+    return {
+      preset: settings.agentPreset || "codex",
+      model: mapping?.supportsModel !== false ? settings.agentModel.trim() : "",
+      profile:
+        settings.agentPreset === "codex" || settings.agentPreset === "omp"
+          ? settings.agentProfile.trim()
+          : "",
+      reasoningEffort:
+        mapping?.supportsReasoning !== false
+          ? normalizeRwikiEffort(settings.agentReasoningEffort)
+          : "",
+    };
+  }
+  return null;
+}
+
+export function buildRwikiConfigYaml(settings: RepoWikiSettingsValues): string {
+  const profileName = sanitizeProfileName(settings.profileName);
+  const lines: string[] = [
+    "# Managed by Paseo RepoWiki plugin (API keys are never written to this file).",
+    "version: 1",
+  ];
+
+  if (settings.executorMode === "api") {
+    lines.push(`default_executor: ${yamlString(profileName)}`);
+    lines.push("executors:");
+    lines.push(`  ${profileName}:`);
+    lines.push('    type: "api"');
+    lines.push(`    protocol: ${yamlString(settings.protocol || "openai-chat")}`);
+    if (settings.baseUrl.trim()) {
+      lines.push(`    base_url: ${yamlString(settings.baseUrl.trim())}`);
+    }
+    if (settings.model.trim()) {
+      lines.push(`    model: ${yamlString(settings.model.trim())}`);
+    }
+    const keyEnv = settings.apiKeyEnv.trim();
+    if (keyEnv && isValidEnvName(keyEnv)) {
+      lines.push(`    api_key_env: ${yamlString(keyEnv)}`);
+    }
+    if (settings.contextTokens > 0) {
+      lines.push(`    context_tokens: ${settings.contextTokens}`);
+    }
+    if (settings.maxReadLines > 0) {
+      lines.push(`    max_read_lines: ${settings.maxReadLines}`);
+    }
+    if (settings.maxToolBytes > 0) {
+      lines.push(`    max_tool_bytes: ${settings.maxToolBytes}`);
+    }
+    if (settings.maxOutputTokens > 0) {
+      lines.push(`    max_output_tokens: ${settings.maxOutputTokens}`);
+    }
+    if (settings.reasoningEffort) {
+      lines.push(`    reasoning_effort: ${yamlString(settings.reasoningEffort)}`);
+    }
+    if (settings.timeoutSeconds > 0) {
+      lines.push(`    timeout_seconds: ${settings.timeoutSeconds}`);
+    }
+  } else if (settings.executorMode === "agent" || settings.executorMode === "paseo") {
+    const agent = resolveEffectiveAgentProfile(settings);
+    if (!agent) {
+      throw new Error(
+        `Paseo Provider "${settings.paseoProvider}" 暂不支持映射为 rwiki 内置执行器（支持 codex / omp / antigravity / claude / opencode / cursor，或切换 Direct API 模式）。`,
+      );
+    }
+    lines.push(`default_executor: ${yamlString(profileName)}`);
+    lines.push("executors:");
+    lines.push(`  ${profileName}:`);
+    lines.push('    type: "agent"');
+    lines.push(`    preset: ${yamlString(agent.preset)}`);
+    if (agent.model) {
+      lines.push(`    model: ${yamlString(agent.model)}`);
+    }
+    if (agent.profile) {
+      lines.push(`    profile: ${yamlString(agent.profile)}`);
+    }
+    if (agent.reasoningEffort) {
+      lines.push(`    reasoning_effort: ${yamlString(agent.reasoningEffort)}`);
+    }
+    if (settings.contextTokens > 0) {
+      lines.push(`    context_tokens: ${settings.contextTokens}`);
+    }
+    if (settings.maxReadLines > 0) {
+      lines.push(`    max_read_lines: ${settings.maxReadLines}`);
+    }
+    if (settings.maxToolBytes > 0) {
+      lines.push(`    max_tool_bytes: ${settings.maxToolBytes}`);
+    }
+    if (settings.timeoutSeconds > 0) {
+      lines.push(`    timeout_seconds: ${settings.timeoutSeconds}`);
+    }
+  }
+
+  if (settings.concurrency > 0) {
+    lines.push(`concurrency: ${settings.concurrency}`);
+  }
+  if (settings.maxRequests !== 0 || settings.maxTokens !== 0) {
+    lines.push("budget:");
+    if (settings.maxRequests !== 0) {
+      lines.push(`  max_requests: ${settings.maxRequests}`);
+    }
+    if (settings.maxTokens !== 0) {
+      lines.push(`  max_tokens: ${settings.maxTokens}`);
+    }
+  }
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+export async function getRwikiConfigPath(binPath: string): Promise<string> {
+  const { stdout } = await execRwiki(binPath, ["config", "path"], {
+    timeoutMs: 5_000,
+  });
+  return stdout.trim();
+}
+
+let configSyncChain: Promise<unknown> = Promise.resolve();
+
+export function syncSettingsToRwikiConfig(
+  settings: RepoWikiSettingsValues,
+): Promise<{ ok: boolean; configPath: string; message: string }> {
+  const next = configSyncChain
+    .catch(() => undefined)
+    .then(() => syncSettingsToRwikiConfigInternal(settings));
+  configSyncChain = next;
+  return next;
+}
+
+async function syncSettingsToRwikiConfigInternal(
+  settings: RepoWikiSettingsValues,
+): Promise<{ ok: boolean; configPath: string; message: string }> {
+  if (settings.executorMode === "rwiki-config") {
+    const bin = await resolveRwikiBinary(settings.rwikiPath);
+    const configPath = bin.available ? await getRwikiConfigPath(bin.path) : "";
+    return {
+      ok: true,
+      configPath,
+      message: "Using existing rwiki config.yaml (sync skipped).",
+    };
+  }
+
+  const bin = await resolveRwikiBinary(settings.rwikiPath);
+  if (!bin.available) {
+    return {
+      ok: false,
+      configPath: "",
+      message: `rwiki binary not found at "${bin.path}". Install rwiki or set its path in Settings.`,
+    };
+  }
+
+  const configPath = await getRwikiConfigPath(bin.path);
+  if (!configPath) {
+    return {
+      ok: false,
+      configPath: "",
+      message: "Could not resolve rwiki config path.",
+    };
+  }
+
+  let yamlText: string;
+  try {
+    yamlText = buildRwikiConfigYaml(settings);
+  } catch (err) {
+    return {
+      ok: false,
+      configPath,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+  let previousContent: string | null = null;
+  try {
+    previousContent = await fs.readFile(configPath, "utf8");
+  } catch {
+    previousContent = null;
+  }
+
+  await fs.mkdir(path.dirname(configPath), { recursive: true });
+  const tmpPath = `${configPath}.paseo-tmp-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
+  await fs.writeFile(tmpPath, yamlText, { encoding: "utf8", mode: 0o600 });
+  await fs.rename(tmpPath, configPath);
+
+  // Validate immediately with rwiki config show --json; rollback if invalid.
+  const check = await execRwiki(bin.path, ["--json", "config", "show"], {
+    timeoutMs: 8_000,
+    allowNonZero: true,
+  });
+  if (check.exitCode !== 0) {
+    try {
+      if (previousContent !== null) {
+        await fs.writeFile(configPath, previousContent, {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+      } else {
+        await fs.unlink(configPath);
+      }
+    } catch {
+      // ignore rollback errors
+    }
+    return {
+      ok: false,
+      configPath,
+      message: `rwiki rejected generated config: ${(check.stderr || check.stdout).trim()}`,
+    };
+  }
+
+  return {
+    ok: true,
+    configPath,
+    message: `Synced profile "${sanitizeProfileName(settings.profileName)}" to ${configPath}`,
+  };
+}
+
+export class WikiJobManager {
+  private readonly jobs = new Map<string, ActiveJobRecord>();
+
+  getJob(rootPath: string): WikiJobSnapshot | null {
+    return this.jobs.get(rootPath)?.snapshot ?? null;
+  }
+
+  getActiveJobsForRoot(rootPath: string): Array<{
+    key: string;
+    language: string;
+    effectiveRoot: string;
+    snapshot: WikiJobSnapshot;
+  }> {
+    const out: Array<{
+      key: string;
+      language: string;
+      effectiveRoot: string;
+      snapshot: WikiJobSnapshot;
+    }> = [];
+    for (const [key, rec] of this.jobs.entries()) {
+      if (rec.snapshot.rootPath === rootPath && rec.snapshot.status === "running") {
+        out.push({
+          key,
+          language: rec.language || "",
+          effectiveRoot: rec.effectiveRoot || rootPath,
+          snapshot: rec.snapshot,
+        });
+      }
+    }
+    return out;
+  }
+
+  async cancelJob(rootPath: string): Promise<boolean> {
+    const rec = this.jobs.get(rootPath);
+    if (!rec || rec.snapshot.status !== "running" || !rec.child) {
+      return false;
+    }
+    rec.snapshot = {
+      ...rec.snapshot,
+      status: "cancelled",
+      finishedAt: new Date().toISOString(),
+      summary: "Cancelled by user",
+    };
+    const child = rec.child;
+    rec.child = null;
+    try {
+      child.kill("SIGINT");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1_200);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    } catch {
+      // fall through to terminateProcess
+    }
+    await terminateProcess(child);
+    return true;
+  }
+
+  async shutdownAll(): Promise<void> {
+    const active = [...this.jobs.values()].filter(
+      (r) => r.snapshot.status === "running" && r.child,
+    );
+    await Promise.all(
+      active.map(async (r) => {
+        if (r.child) {
+          await terminateProcess(r.child);
+          r.child = null;
+        }
+      }),
+    );
+  }
+
+  async startAction(
+    settings: RepoWikiSettingsValues,
+    input: {
+      rootPath: string;
+      effectiveRoot?: string;
+      jobKey?: string;
+      action: WikiAction;
+      language?: string;
+      privateMode?: boolean;
+      createMissing?: boolean;
+      dryRun?: boolean;
+      only?: string;
+      replanCatalog?: boolean;
+      autoGenerate?: boolean;
+    },
+  ): Promise<WikiJobSnapshot> {
+    const key = input.jobKey || input.rootPath;
+    const workRoot = input.effectiveRoot || input.rootPath;
+    const existing = this.jobs.get(key);
+    if (existing && existing.snapshot.status === "running") {
+      return existing.snapshot;
+    }
+
+    const bin = await resolveRwikiBinary(settings.rwikiPath);
+    if (!bin.available) {
+      const failed: WikiJobSnapshot = {
+        jobId: `err-${Date.now()}`,
+        rootPath: input.rootPath,
+        action: input.action,
+        status: "failed",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        exitCode: 127,
+        summary: `rwiki binary not found (${bin.path})`,
+        outputTail:
+          "Install rwiki (`go install github.com/edynasty/RepoWiki/cmd/rwiki@v0.1.0`) or set the rwiki path in Settings > Plugins > RepoWiki.",
+      };
+      this.jobs.set(key, {
+        snapshot: failed,
+        child: null,
+        redactions: [],
+      });
+      return failed;
+    }
+
+    // Build args & secret-safe env
+    const args: string[] = ["-C", workRoot];
+    const extraEnv: Record<string, string> = {};
+    const redactions: string[] = [];
+
+    if (input.action === "init") {
+      args.push("init", "--language", input.language || settings.defaultLanguage || "zh-CN");
+      if (input.privateMode) {
+        args.push("--private");
+      }
+    } else if (input.action === "verify") {
+      args.push("--json", "verify");
+    } else {
+      // generate or update
+      if (settings.syncToRwikiConfig && settings.executorMode !== "rwiki-config") {
+        const synced = await syncSettingsToRwikiConfig(settings);
+        if (!synced.ok) {
+          const failed: WikiJobSnapshot = {
+            jobId: `cfg-${Date.now()}`,
+            rootPath: input.rootPath,
+            action: input.action,
+            status: "failed",
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            exitCode: 2,
+            summary: synced.message,
+            outputTail: synced.message,
+          };
+          this.jobs.set(key, {
+            snapshot: failed,
+            child: null,
+            redactions: [],
+          });
+          return failed;
+        }
+      }
+
+      // Full regenerate (`generate` + `replanCatalog` without `--only`/`--dry-run`):
+      // clean this language's `.rwiki/knowledge` directory so stale docs from prior
+      // runs are removed while keeping `.rwiki/config.yaml` and the other language intact.
+      if (
+        input.action === "generate" &&
+        input.replanCatalog &&
+        !input.dryRun &&
+        !input.only?.trim()
+      ) {
+        const rwikiDir = path.join(workRoot, ".rwiki");
+        try {
+          const stat = await fs.stat(rwikiDir);
+          if (stat.isDirectory()) {
+            const knowledgeDir = path.join(rwikiDir, "knowledge");
+            await fs.rm(knowledgeDir, { recursive: true, force: true });
+            await fs.mkdir(knowledgeDir, { recursive: true });
+            await fs.writeFile(path.join(knowledgeDir, ".gitkeep"), "", "utf8");
+            await fs.rm(path.join(rwikiDir, ".txn"), {
+              recursive: true,
+              force: true,
+            });
+          }
+        } catch {
+          // If .rwiki doesn't exist yet, let rwiki handle it normally.
+        }
+      }
+
+      args.push(
+        input.action,
+        "--output",
+        "plain",
+        "--overview-first",
+        "--progressive-catalog",
+        "--catalog-depth",
+        "3",
+      );
+      if (input.replanCatalog) {
+        args.push("--replan-catalog");
+      }
+      if (input.action === "update" && input.createMissing) {
+        args.push("--create");
+      }
+      if (input.dryRun) {
+        args.push("--dry-run");
+      }
+      if (input.only?.trim()) {
+        args.push("--only", input.only.trim());
+      }
+      if (settings.concurrency > 0) {
+        args.push("--concurrency", String(settings.concurrency));
+      }
+      if (settings.contextTokens > 0) {
+        args.push("--context-tokens", String(settings.contextTokens));
+      }
+      if (settings.maxReadLines > 0) {
+        args.push("--max-read-lines", String(settings.maxReadLines));
+      }
+      if (settings.maxToolBytes > 0) {
+        args.push("--max-tool-bytes", String(settings.maxToolBytes));
+      }
+      if (settings.maxRequests !== 0) {
+        args.push("--max-requests", String(settings.maxRequests));
+      }
+      if (settings.maxTokens !== 0) {
+        args.push("--max-tokens", String(settings.maxTokens));
+      } else if (
+        settings.executorMode === "paseo" ||
+        settings.executorMode === "agent"
+      ) {
+        // External coding agents report total input including cached tokens; avoid
+        // prematurely aborting full-repo runs at rwiki's 3M total-token ceiling.
+        args.push("--max-tokens", "-1");
+      }
+
+      const profileName = sanitizeProfileName(settings.profileName);
+      if (settings.executorMode === "api") {
+        if (settings.syncToRwikiConfig) {
+          args.push("--executor", profileName);
+        } else {
+          args.push("--executor", "model");
+          if (settings.baseUrl.trim()) extraEnv.RWIKI_LLM_BASE_URL = settings.baseUrl.trim();
+          if (settings.model.trim()) extraEnv.RWIKI_LLM_MODEL = settings.model.trim();
+          if (settings.protocol) extraEnv.RWIKI_LLM_PROTOCOL = settings.protocol;
+          if (settings.reasoningEffort) {
+            extraEnv.RWIKI_LLM_REASONING_EFFORT = settings.reasoningEffort;
+          }
+        }
+        if (settings.apiKey.trim()) {
+          const secret = settings.apiKey.trim();
+          redactions.push(secret);
+          extraEnv.RWIKI_LLM_API_KEY = secret;
+          const envName = settings.apiKeyEnv.trim();
+          if (envName && isValidEnvName(envName)) {
+            extraEnv[envName] = secret;
+          }
+        }
+      } else if (
+        settings.executorMode === "agent" ||
+        settings.executorMode === "paseo"
+      ) {
+        if (settings.syncToRwikiConfig) {
+          args.push("--executor", profileName);
+        } else {
+          const agent = resolveEffectiveAgentProfile(settings);
+          if (!agent) {
+            const failed: WikiJobSnapshot = {
+              jobId: `cfg-${Date.now()}`,
+              rootPath: input.rootPath,
+              action: input.action,
+              status: "failed",
+              startedAt: new Date().toISOString(),
+              finishedAt: new Date().toISOString(),
+              exitCode: 2,
+              summary: `Paseo Provider "${settings.paseoProvider}" 不支持映射为 rwiki 执行器`,
+              outputTail:
+                "请在 Provider 设置中选择 codex / omp / antigravity / claude / opencode / cursor，或切换到 Direct API 模式。",
+            };
+            this.jobs.set(key, {
+              snapshot: failed,
+              child: null,
+              redactions: [],
+            });
+            return failed;
+          }
+          args.push("--executor", `agent:${agent.preset}`);
+          if (agent.model) {
+            args.push("--model", agent.model);
+          }
+          if (agent.reasoningEffort) {
+            args.push("--reasoning-effort", agent.reasoningEffort);
+          }
+        }
+      }
+    }
+
+    const jobId = `wiki-${input.action}-${Date.now()}`;
+    const record: ActiveJobRecord = {
+      snapshot: {
+        jobId,
+        rootPath: input.rootPath,
+        action: input.action,
+        status: "running",
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        exitCode: null,
+        summary: `Running rwiki ${input.action}...`,
+        outputTail: "",
+      },
+      child: null,
+      redactions,
+      effectiveRoot: workRoot,
+      language: input.language || "",
+    };
+    this.jobs.set(key, record);
+
+    const child = spawnProcess(bin.path, args, {
+      cwd: workRoot,
+      env: buildAugmentedEnv(extraEnv),
+      stdio: "pipe",
+    });
+    record.child = child;
+
+    const appendOutput = (chunk: Buffer | string) => {
+      const text = redactSecrets(chunk.toString(), record.redactions);
+      const combined = record.snapshot.outputTail + text;
+      record.snapshot = {
+        ...record.snapshot,
+        outputTail:
+          combined.length > MAX_OUTPUT_CHARS
+            ? combined.slice(combined.length - MAX_OUTPUT_CHARS)
+            : combined,
+      };
+    };
+
+    child.stdout.on("data", appendOutput);
+    child.stderr.on("data", appendOutput);
+
+    child.on("error", (err) => {
+      appendOutput(`\n[process error] ${err.message}\n`);
+      if (record.snapshot.status === "running") {
+        record.snapshot = {
+          ...record.snapshot,
+          status: "failed",
+          finishedAt: new Date().toISOString(),
+          exitCode: 1,
+          summary: err.message,
+        };
+      }
+      record.child = null;
+    });
+
+    child.on("close", (code) => {
+      record.child = null;
+      if (record.snapshot.status === "cancelled") {
+        return;
+      }
+      const exitCode = code ?? 1;
+      const ok = exitCode === 0;
+      record.snapshot = {
+        ...record.snapshot,
+        status: ok ? "succeeded" : "failed",
+        finishedAt: new Date().toISOString(),
+        exitCode,
+        summary: ok
+          ? `rwiki ${input.action} completed`
+          : summarizeRwikiFailure(record.snapshot.outputTail, input.action, exitCode),
+      };
+    });
+
+    // For fast commands (init, verify), await completion up to 15s for instant UI feedback.
+    if (input.action === "init" || input.action === "verify") {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 15_000);
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        child.once("error", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+
+    if (
+      input.action === "init" &&
+      input.autoGenerate &&
+      record.snapshot.status === "succeeded"
+    ) {
+      return this.startAction(settings, {
+        ...input,
+        action: "generate",
+        autoGenerate: false,
+      });
+    }
+
+    return record.snapshot;
+  }
+}
+
+function summarizeRwikiFailure(
+  outputTail: string,
+  action: string,
+  exitCode: number,
+): string {
+  const lines = outputTail
+    .trim()
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Look for the run summary line:
+  // "run ...: planned 27 | 19 published, 0 unchanged, 8 rejected, 0 failed, 0 skipped, 1786s"
+  const runSummaryRe =
+    /planned\s+(\d+)\s*\|\s*(\d+)\s+published,\s*(\d+)\s+unchanged,\s*(\d+)\s+rejected,\s*(\d+)\s+failed,\s*(\d+)\s+skipped/i;
+  let runMatch: RegExpMatchArray | null = null;
+  const problemIds: string[] = [];
+  let stoppedLine = "";
+
+  for (const line of lines) {
+    const m = line.match(runSummaryRe);
+    if (m) runMatch = m;
+    const rej = line.match(/^(?:rejected|failed)\s+([^\s:]+):/i);
+    if (rej && !problemIds.includes(rej[1])) {
+      problemIds.push(rej[1]);
+    }
+    if (line.toLowerCase().startsWith("stopped:")) {
+      stoppedLine = line.slice("stopped:".length).trim();
+    }
+  }
+
+  if (runMatch) {
+    const published = Number(runMatch[2]);
+    const rejected = Number(runMatch[4]);
+    const failed = Number(runMatch[5]);
+    const parts: string[] = [];
+    if (published > 0) parts.push(`${published} 已发布`);
+    if (rejected > 0) parts.push(`${rejected} 校验未通过`);
+    if (failed > 0) parts.push(`${failed} 执行失败`);
+    const sample =
+      problemIds.length > 0
+        ? `（${problemIds.slice(0, 2).join("、")}${problemIds.length > 2 ? ` 等 ${problemIds.length} 项` : ""}）`
+        : "";
+    const stopSuffix = stoppedLine ? ` · ${stoppedLine}` : "";
+    return `部分词条未通过：${parts.join("，")}${sample}${stopSuffix}，可点击「续跑失败词条」或左侧红点重试`;
+  }
+
+  // Filter out trailing boilerplate hint lines like "next: run the same command again..."
+  const meaningful = lines.filter(
+    (l) => !l.toLowerCase().startsWith("next:"),
+  );
+  const last = meaningful.pop() ?? "";
+  return last || `rwiki ${action} failed (exit ${exitCode})`;
+}
+
+function getReleaseTargetSuffix(): { suffix: string; isZip: boolean } | null {
+  const osMap: Record<string, string> = {
+    darwin: "darwin",
+    linux: "linux",
+    win32: "windows",
+  };
+  const archMap: Record<string, string> = {
+    arm64: "arm64",
+    x64: "amd64",
+  };
+  const goOs = osMap[process.platform];
+  const goArch = archMap[process.arch];
+  if (!goOs || !goArch) return null;
+  const isZip = goOs === "windows";
+  return {
+    suffix: `_${goOs}_${goArch}.${isZip ? "zip" : "tar.gz"}`,
+    isZip,
+  };
+}
+
+function getDefaultInstallDir(): string {
+  const home = os.homedir();
+  if (isWindows()) {
+    const localAppData =
+      process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    return path.join(localAppData, "rwiki");
+  }
+  return path.join(home, ".local", "bin");
+}
+
+async function findBinaryInDir(dir: string, binName: string): Promise<string | null> {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isFile() && entry.name === binName) {
+      return full;
+    }
+    if (entry.isDirectory()) {
+      const nested = await findBinaryInDir(full, binName);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { headers, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const FALLBACK_RWIKI_RELEASE_TAG = "v0.1.0";
+
+async function resolveLatestReleaseTag(): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const resp = await fetch(
+      "https://github.com/edynasty/RepoWiki/releases/latest",
+      {
+        method: "HEAD",
+        redirect: "manual",
+        headers: { "User-Agent": "paseo-plugin-repowiki" },
+        signal: controller.signal,
+      },
+    );
+    const loc = resp.headers.get("location") ?? resp.url ?? "";
+    const match = loc.match(/\/releases\/tag\/([^/?#]+)/);
+    if (match?.[1]) {
+      return decodeURIComponent(match[1]);
+    }
+    return FALLBACK_RWIKI_RELEASE_TAG;
+  } catch {
+    return FALLBACK_RWIKI_RELEASE_TAG;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function installFromGithubRelease(): Promise<{
+  ok: boolean;
+  rwikiPath: string;
+  rwikiVersion: string;
+  message: string;
+}> {
+  const target = getReleaseTargetSuffix();
+  if (!target) {
+    return {
+      ok: false,
+      rwikiPath: "",
+      rwikiVersion: "",
+      message: `暂不支持当前平台预编译包 (${process.platform}/${process.arch})`,
+    };
+  }
+
+  const tag = await resolveLatestReleaseTag();
+  const ver = tag.replace(/^v/, "");
+  const assetName = `rwiki_${ver}${target.suffix}`;
+  const baseDownload = `https://github.com/edynasty/RepoWiki/releases/download/${encodeURIComponent(tag)}`;
+  const assetUrl = `${baseDownload}/${assetName}`;
+  const checksumsUrl = `${baseDownload}/checksums.txt`;
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "rwiki-install-"));
+  try {
+    const archivePath = path.join(tmpDir, assetName);
+    const dlResp = await fetchWithTimeout(
+      assetUrl,
+      { "User-Agent": "paseo-plugin-repowiki" },
+      60_000,
+    );
+    if (!dlResp.ok) {
+      throw new Error(`下载 ${assetName} 失败 (HTTP ${dlResp.status})`);
+    }
+    const archiveBuf = Buffer.from(await dlResp.arrayBuffer());
+    await fs.writeFile(archivePath, archiveBuf);
+
+    // Verify SHA-256 against checksums.txt when published in the same release
+    const sumResp = await fetchWithTimeout(
+      checksumsUrl,
+      { "User-Agent": "paseo-plugin-repowiki" },
+      15_000,
+    );
+    if (sumResp.ok) {
+      const sumText = await sumResp.text();
+      const expectedLine = sumText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.endsWith(` ${assetName}`) || l.endsWith(`*${assetName}`));
+      if (expectedLine) {
+        const expectedHash = expectedLine.split(/\s+/)[0]?.toLowerCase() ?? "";
+        const actualHash = crypto
+          .createHash("sha256")
+          .update(archiveBuf)
+          .digest("hex")
+          .toLowerCase();
+        if (expectedHash && actualHash !== expectedHash) {
+          throw new Error(
+            `校验失败：${assetName} SHA-256 不匹配 (expected ${expectedHash.slice(0, 12)}, got ${actualHash.slice(0, 12)})`,
+          );
+        }
+      }
+    }
+
+    const extractDir = path.join(tmpDir, "extract");
+    await fs.mkdir(extractDir, { recursive: true });
+    if (target.isZip) {
+      await execCommand(
+        "powershell",
+        [
+          "-NoProfile",
+          "-Command",
+          `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+        ],
+        { env: buildAugmentedEnv(), timeout: 30_000 },
+      );
+    } else {
+      await execCommand("tar", ["-xzf", archivePath, "-C", extractDir], {
+        env: buildAugmentedEnv(),
+        timeout: 30_000,
+      });
+    }
+
+    const binName = isWindows() ? "rwiki.exe" : "rwiki";
+    const extractedBin = await findBinaryInDir(extractDir, binName);
+    if (!extractedBin) {
+      throw new Error(`解压后未找到 ${binName}`);
+    }
+
+    const installDir = getDefaultInstallDir();
+    await fs.mkdir(installDir, { recursive: true });
+    const finalPath = path.join(installDir, binName);
+    const stagingPath = path.join(installDir, `.${binName}.tmp-${process.pid}-${Date.now()}`);
+    await fs.copyFile(extractedBin, stagingPath);
+    if (!isWindows()) {
+      await fs.chmod(stagingPath, 0o755);
+    }
+    await fs.rename(stagingPath, finalPath);
+
+    const { stdout } = await execCommand(finalPath, ["version"], {
+      env: buildAugmentedEnv(),
+      timeout: 8_000,
+    });
+    const version = stdout.trim().split(/\r?\n/)[0]?.trim() || tag || "rwiki";
+    return {
+      ok: true,
+      rwikiPath: finalPath,
+      rwikiVersion: version,
+      message: `已从 GitHub Release (${tag}) 安装 ${version} 至 ${finalPath}`,
+    };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function installViaGo(): Promise<{
+  ok: boolean;
+  rwikiPath: string;
+  rwikiVersion: string;
+  message: string;
+}> {
+  await execCommand(
+    "go",
+    ["install", "github.com/edynasty/RepoWiki/cmd/rwiki@latest"],
+    {
+      env: buildAugmentedEnv(),
+      timeout: 180_000,
+    },
+  );
+  const bin = await resolveRwikiBinary();
+  if (!bin.available) {
+    throw new Error("go install 已执行，但未在 PATH 或 ~/go/bin 中检测到 rwiki");
+  }
+  return {
+    ok: true,
+    rwikiPath: bin.path,
+    rwikiVersion: bin.version,
+    message: `已通过 go install 安装 ${bin.version} 至 ${bin.path}`,
+  };
+}
+
+export async function installRwikiBinary(
+  method: "auto" | "release" | "go" = "auto",
+): Promise<{
+  ok: boolean;
+  rwikiPath: string;
+  rwikiVersion: string;
+  method: string;
+  message: string;
+}> {
+  const errors: string[] = [];
+
+  if (method === "auto" || method === "release") {
+    try {
+      const res = await installFromGithubRelease();
+      if (res.ok) {
+        return { ...res, method: "github-release" };
+      }
+      errors.push(res.message);
+    } catch (err) {
+      errors.push(
+        `GitHub Release: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  if (method === "auto" || method === "go") {
+    try {
+      const res = await installViaGo();
+      if (res.ok) {
+        return { ...res, method: "go-install" };
+      }
+      errors.push(res.message);
+    } catch (err) {
+      errors.push(
+        `go install: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return {
+    ok: false,
+    rwikiPath: "",
+    rwikiVersion: "",
+    method,
+    message: `自动安装 rwiki 失败：${errors.join("；")}`,
+  };
+}

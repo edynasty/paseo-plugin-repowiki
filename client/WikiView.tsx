@@ -1,0 +1,3396 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import {
+  type PluginWorkspacePanelProps,
+  useRpc,
+  useSettings,
+  useWorkspace,
+} from "@getpaseo/plugin/client";
+import {
+  Icon,
+  Loading,
+  Modal,
+  ScrollView,
+  TextInput,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PanResponder, Pressable, Text, View } from "react-native";
+import {
+  type WikiAction,
+  type WikiCatalogEntry,
+  type WikiProgressSnapshot,
+  type WikiProgressTask,
+  wikiCancelJobRpc,
+  wikiExportRpc,
+  wikiHooksToggleRpc,
+  wikiInstallRwikiRpc,
+  wikiJobStatusRpc,
+  wikiOverviewRpc,
+  wikiReadRpc,
+  wikiRunActionRpc,
+  wikiSearchRpc,
+  wikiVerifyRpc,
+} from "../shared/rpc";
+import { type WikiLanguage, repowikiSettings } from "../shared/settings";
+import { formatZhDateTime } from "./format";
+import { WikiLobby } from "./WikiLobby";
+import { WikiReader, WikiTabBar, type WikiTab } from "./WikiReader";
+import { flattenWikiTreeEntries, WikiTree } from "./WikiTree";
+
+export interface WikiViewProps {
+  theme: PluginTheme;
+  compact: boolean;
+  hostId: string;
+  initialRootPath?: string;
+  initialProjectName?: string;
+  initialEntryId?: string;
+  lockedProject?: boolean;
+  onOpenSettings(): void;
+}
+
+function PillToggle({
+  value,
+  disabled,
+  theme,
+  accessibilityLabel,
+  onPress,
+}: {
+  value: boolean;
+  disabled?: boolean;
+  theme: PluginTheme;
+  accessibilityLabel: string;
+  onPress(): void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="switch"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ checked: value, disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={{
+        width: 36,
+        height: 20,
+        borderRadius: 10,
+        padding: 2,
+        justifyContent: "center",
+        alignItems: value ? "flex-end" : "flex-start",
+        backgroundColor: value
+          ? theme.colors.statusSuccess
+          : theme.colors.surface0,
+        borderWidth: 1,
+        borderColor: value
+          ? theme.colors.statusSuccess
+          : theme.colors.foregroundMuted,
+        opacity: disabled ? 0.5 : 1,
+      }}
+    >
+      <View
+        style={{
+          width: 14,
+          height: 14,
+          borderRadius: 7,
+          backgroundColor: theme.colors.accentForeground,
+        }}
+      />
+    </Pressable>
+  );
+}
+
+export function WikiView({
+  theme,
+  compact,
+  hostId,
+  initialRootPath,
+  initialProjectName,
+  initialEntryId,
+  lockedProject,
+  onOpenSettings,
+}: WikiViewProps) {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const settingsState = useSettings(repowikiSettings);
+
+  const [selectedRoot, setSelectedRoot] = useState(initialRootPath ?? "");
+  const [selectedProjectName, setSelectedProjectName] = useState(
+    initialProjectName ?? "",
+  );
+  // Empty string => Qoder "Repo Wiki 概览" screen; non-empty => Markdown document reader.
+  const [selectedEntryId, setSelectedEntryId] = useState(initialEntryId ?? "");
+  const [openTabs, setOpenTabs] = useState<WikiTab[]>(() =>
+    initialEntryId ? [{ id: initialEntryId, title: initialEntryId }] : [],
+  );
+  const [searchInput, setSearchInput] = useState("");
+  const [submittedQuery, setSubmittedQuery] = useState("");
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
+  const [logsModalOpen, setLogsModalOpen] = useState(false);
+  const [mobileShowDetail, setMobileShowDetail] = useState(
+    Boolean(initialEntryId),
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [allTreeCollapsed, setAllTreeCollapsed] = useState(false);
+  const [treeCollapseCmd, setTreeCollapseCmd] = useState<{
+    mode: "expand" | "collapse";
+    seq: number;
+  } | null>(null);
+  // Empty string => use project's primary language; explicit "en" / "zh-CN" switches to that language's wiki.
+  const [selectedLanguage, setSelectedLanguage] = useState<WikiLanguage | "">(
+    "",
+  );
+  const [sidebarWidth, setSidebarWidth] = useState(296);
+  const [isResizing, setIsResizing] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const sidebarWidthRef = useRef(296);
+  const dragStartWidthRef = useRef(296);
+  const pendingGenerateAfterInit = useRef(false);
+
+  sidebarWidthRef.current = sidebarWidth;
+
+  const splitterPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        dragStartWidthRef.current = sidebarWidthRef.current;
+        setIsResizing(true);
+      },
+      onPanResponderMove: (_evt, gestureState) => {
+        const next = Math.max(
+          200,
+          Math.min(560, Math.round(dragStartWidthRef.current + gestureState.dx)),
+        );
+        setSidebarWidth(next);
+      },
+      onPanResponderRelease: () => setIsResizing(false),
+      onPanResponderTerminate: () => setIsResizing(false),
+    }),
+  ).current;
+
+  // Sync external deep-link params (project row Wiki icon => Layer 2; footer "Repo Wiki" => Layer 1 Lobby)
+  useEffect(() => {
+    if (lockedProject) {
+      if (initialRootPath) setSelectedRoot(initialRootPath);
+      if (initialProjectName) setSelectedProjectName(initialProjectName);
+      return;
+    }
+    setSelectedRoot(initialRootPath ?? "");
+    setSelectedProjectName(initialProjectName ?? "");
+    setSelectedLanguage("");
+    setSelectedEntryId(initialEntryId ?? "");
+    setOpenTabs(
+      initialEntryId ? [{ id: initialEntryId, title: initialEntryId }] : [],
+    );
+    setSubmittedQuery("");
+    setSearchInput("");
+    setMoreActionsOpen(false);
+    setMobileShowDetail(Boolean(initialEntryId));
+  }, [lockedProject, initialRootPath, initialProjectName, initialEntryId]);
+
+  const defaultSettingLanguage: WikiLanguage =
+    settingsState.status === "ready"
+      ? settingsState.values.defaultLanguage
+      : "zh-CN";
+
+  const fetchOverview = useRpc(wikiOverviewRpc);
+  const fetchRead = useRpc(wikiReadRpc);
+  const fetchSearch = useRpc(wikiSearchRpc);
+  const runVerify = useRpc(wikiVerifyRpc);
+  const runAction = useRpc(wikiRunActionRpc);
+  const fetchJobStatus = useRpc(wikiJobStatusRpc);
+  const cancelJob = useRpc(wikiCancelJobRpc);
+  const exportWiki = useRpc(wikiExportRpc);
+  const toggleHooks = useRpc(wikiHooksToggleRpc);
+  const installRwiki = useRpc(wikiInstallRwikiRpc);
+
+  const overviewQuery = useQuery({
+    queryKey: ["repowiki", "overview", selectedRoot, selectedLanguage],
+    queryFn: () =>
+      fetchOverview({
+        rootPath: selectedRoot,
+        language: selectedLanguage || undefined,
+      }),
+    enabled: Boolean(selectedRoot),
+    staleTime: 10_000,
+  });
+
+  const overview = overviewQuery.data;
+
+  const activeLanguage: WikiLanguage =
+    selectedLanguage ||
+    (overview?.language === "en" || overview?.language === "zh-CN"
+      ? overview.language
+      : defaultSettingLanguage);
+
+  const handleSelectLanguage = (lang: WikiLanguage) => {
+    if (lang === activeLanguage && selectedLanguage === lang) return;
+    setSelectedLanguage(lang);
+    setSelectedEntryId("");
+    setOpenTabs([]);
+    setSubmittedQuery("");
+    setSearchInput("");
+    pendingGenerateAfterInit.current = false;
+  };
+
+  const jobQuery = useQuery({
+    queryKey: ["repowiki", "job", selectedRoot, activeLanguage, logsModalOpen],
+    queryFn: () =>
+      fetchJobStatus({
+        rootPath: selectedRoot,
+        language: activeLanguage,
+        includeRunLogs: logsModalOpen,
+      }),
+    enabled: Boolean(selectedRoot),
+    refetchInterval: (query) => {
+      const status = query.state.data?.job?.status;
+      const progress = query.state.data?.progress;
+      if (progress?.active && progress.stage === "catalog_planning") {
+        return 1_000;
+      }
+      return status === "running" || progress?.active ? 1_500 : false;
+    },
+  });
+
+  const activeJob = jobQuery.data?.job ?? null;
+  const progress: WikiProgressSnapshot | null =
+    jobQuery.data?.progress ?? null;
+  const isJobRunning = activeJob?.status === "running";
+  const isGenerating = isJobRunning || Boolean(progress?.active);
+  const isPaused =
+    !isGenerating &&
+    progress?.stage === "paused" &&
+    progress.total > 0 &&
+    progress.completed < progress.total;
+
+  // Stream newly completed entries into the tree & reader immediately while generating
+  const lastCompletedCountRef = useRef(0);
+  useEffect(() => {
+    lastCompletedCountRef.current = 0;
+  }, [selectedRoot, activeLanguage]);
+
+  useEffect(() => {
+    if (!progress) return;
+    if (progress.completed > lastCompletedCountRef.current) {
+      lastCompletedCountRef.current = progress.completed;
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "overview", selectedRoot],
+      });
+    } else if (progress.completed < lastCompletedCountRef.current) {
+      lastCompletedCountRef.current = progress.completed;
+    }
+  }, [progress, queryClient, selectedRoot]);
+
+  const actionMutation = useMutation({
+    mutationFn: (payload: {
+      action: WikiAction;
+      language?: string;
+      createMissing?: boolean;
+      only?: string;
+      replanCatalog?: boolean;
+      autoGenerate?: boolean;
+    }) =>
+      runAction({
+        rootPath: selectedRoot,
+        action: payload.action,
+        language: payload.language ?? activeLanguage,
+        createMissing: payload.createMissing,
+        only: payload.only,
+        replanCatalog: payload.replanCatalog,
+        autoGenerate: payload.autoGenerate,
+      }),
+    onSuccess: (snapshot, vars) => {
+      const targetLang = vars.language ?? activeLanguage;
+      lastCompletedCountRef.current = 0;
+      if (vars.replanCatalog && !vars.only) {
+        setSelectedEntryId("");
+        setOpenTabs([]);
+        setSubmittedQuery("");
+        void queryClient.invalidateQueries({
+          queryKey: ["repowiki", "overview", selectedRoot],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["repowiki", "read", selectedRoot],
+        });
+      }
+      if (vars.autoGenerate) {
+        void queryClient.invalidateQueries({
+          queryKey: ["repowiki", "overview", selectedRoot],
+        });
+      }
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "job", selectedRoot, targetLang],
+      });
+      toast.show(
+        vars.only
+          ? `已启动生成条目「${vars.only}」`
+          : vars.replanCatalog
+            ? `已清空旧文档并重新生成 (${targetLang})`
+            : `已启动 rwiki ${snapshot.action} (${targetLang})`,
+        {
+          variant: "info",
+        },
+      );
+    },
+    onError: (err) => {
+      pendingGenerateAfterInit.current = false;
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  // Refresh overview (and chain generate after init if requested) when a job finishes.
+  const [lastSeenFinished, setLastSeenFinished] = useState<string | null>(null);
+  useEffect(() => {
+    if (
+      activeJob &&
+      activeJob.status !== "running" &&
+      activeJob.finishedAt &&
+      activeJob.finishedAt !== lastSeenFinished
+    ) {
+      setLastSeenFinished(activeJob.finishedAt);
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "overview", selectedRoot],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "lobby-summaries"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "summaries"],
+      });
+
+      if (activeJob.status === "succeeded") {
+        if (
+          activeJob.action === "init" &&
+          pendingGenerateAfterInit.current
+        ) {
+          pendingGenerateAfterInit.current = false;
+          toast.show(
+            `初始化完成，正在自动生成 ${activeLanguage === "zh-CN" ? "简体中文" : "English"} Repo Wiki...`,
+            {
+              variant: "info",
+            },
+          );
+          actionMutation.mutate({ action: "generate", language: activeLanguage });
+        } else {
+          toast.show(activeJob.summary, { variant: "success" });
+        }
+      } else if (activeJob.status === "failed") {
+        pendingGenerateAfterInit.current = false;
+        toast.error(activeJob.summary);
+      }
+    }
+  }, [
+    activeJob,
+    lastSeenFinished,
+    queryClient,
+    selectedRoot,
+    activeLanguage,
+    toast,
+    actionMutation,
+  ]);
+
+  const allEntries = useMemo<WikiCatalogEntry[]>(() => {
+    if (!overview) return [];
+    const seen = new Set<string>();
+    const out: WikiCatalogEntry[] = [];
+    for (const item of overview.intro) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        out.push(item);
+      }
+    }
+    for (const group of overview.catalog) {
+      for (const item of group.entries) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          out.push(item);
+        }
+      }
+    }
+    return out;
+  }, [overview]);
+
+  const existingEntryIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of allEntries) {
+      set.add(entry.id);
+    }
+    return set;
+  }, [allEntries]);
+
+  const showLiveTasks = Boolean(
+    progress &&
+      progress.tasks.length > 0 &&
+      (isGenerating || isPaused || progress.failed > 0),
+  );
+
+  const taskStatusMap = useMemo(() => {
+    const map = new Map<string, WikiProgressTask>();
+    if (!showLiveTasks || !progress) return map;
+    for (const task of progress.tasks) {
+      map.set(task.id, task);
+    }
+    return map;
+  }, [showLiveTasks, progress]);
+
+  // Merge published entries with planned/in-progress tasks so Qoder Stage 2 renders the full tree immediately
+  const displayEntries = useMemo<WikiCatalogEntry[]>(() => {
+    if (!showLiveTasks || !progress) return allEntries;
+    const seen = new Set<string>();
+    const out: WikiCatalogEntry[] = [];
+    for (const entry of allEntries) {
+      seen.add(entry.id);
+      out.push(entry);
+    }
+    for (const task of progress.tasks) {
+      if (!seen.has(task.id)) {
+        seen.add(task.id);
+        out.push({
+          id: task.id,
+          title: task.title || task.id,
+          kind: task.kind || "module",
+          summary: "",
+          freshness: "unknown",
+        });
+      }
+    }
+    return out;
+  }, [allEntries, showLiveTasks, progress]);
+
+  const catalogOrder = jobQuery.data?.catalogOrder;
+  const orderMap = useMemo(() => {
+    const map = new Map<string, number>();
+    if (catalogOrder) {
+      for (const [id, ord] of Object.entries(catalogOrder)) {
+        if (ord > 0) {
+          map.set(id, ord);
+        }
+      }
+    }
+    if (progress) {
+      // Only fill from progress.tasks when we already have the full catalog order
+      // or when progress covers the whole catalog (avoid partial --only retry runs
+      // scrambling the full tree order).
+      const hasFullCatalog = map.size > 0;
+      const coversTree =
+        progress.tasks.length >= allEntries.length && progress.tasks.length > 1;
+      if (hasFullCatalog || coversTree || progress.stage === "catalog_planning") {
+        for (const task of progress.tasks) {
+          if (task.order > 0 && !map.has(task.id)) {
+            map.set(task.id, task.order);
+          }
+        }
+      }
+    }
+    return map;
+  }, [catalogOrder, progress, allEntries.length]);
+
+  const orderedEntries = useMemo(
+    () => flattenWikiTreeEntries(allEntries, orderMap, activeLanguage),
+    [allEntries, orderMap, activeLanguage],
+  );
+
+  const entryTitleMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of displayEntries) {
+      map.set(entry.id, entry.title || entry.id);
+    }
+    return map;
+  }, [displayEntries]);
+
+  const handleGenerateSingleEntry = useCallback(
+    (entryId: string) => {
+      if (isGenerating || actionMutation.isPending) {
+        toast.show("当前已有生成任务在运行，请等待或先暂停", {
+          variant: "info",
+        });
+        return;
+      }
+      actionMutation.mutate({
+        action: "generate",
+        language: activeLanguage,
+        only: entryId,
+      });
+    },
+    [isGenerating, actionMutation, activeLanguage, toast],
+  );
+
+  const handleOpenEntry = useCallback(
+    (entryId: string, fallbackTitle?: string) => {
+      const title =
+        entryTitleMap.get(entryId) || fallbackTitle || entryId;
+      const task = taskStatusMap.get(entryId);
+      const isReady =
+        existingEntryIds.has(entryId) ||
+        task?.status === "published" ||
+        task?.status === "unchanged";
+
+      if (!isReady) {
+        if (task?.status === "running") {
+          toast.show(`「${title}」正在生成中，完成后即可直接阅读`, {
+            variant: "info",
+          });
+          return;
+        }
+        if (task?.status === "failed" || task?.status === "rejected") {
+          if (isGenerating) {
+            toast.error(`「${title}」生成失败：${task.error || "请查看日志"}`);
+          } else {
+            handleGenerateSingleEntry(entryId);
+          }
+          return;
+        }
+        if (isGenerating) {
+          toast.show(`「${title}」正在排队等待生成`, { variant: "info" });
+          return;
+        }
+        handleGenerateSingleEntry(entryId);
+        return;
+      }
+
+      setOpenTabs((prev) => {
+        const existing = prev.find((t) => t.id === entryId);
+        if (existing) {
+          if (existing.title === title) return prev;
+          return prev.map((t) => (t.id === entryId ? { ...t, title } : t));
+        }
+        return [...prev, { id: entryId, title }];
+      });
+      setSelectedEntryId(entryId);
+      setMobileShowDetail(true);
+    },
+    [
+      entryTitleMap,
+      taskStatusMap,
+      existingEntryIds,
+      isGenerating,
+      handleGenerateSingleEntry,
+      toast,
+    ],
+  );
+
+  const handleCloseTab = useCallback(
+    (entryId: string) => {
+      setOpenTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === entryId);
+        if (idx < 0) return prev;
+        const next = prev.filter((t) => t.id !== entryId);
+        if (selectedEntryId === entryId) {
+          const fallback = next[idx] ?? next[idx - 1] ?? null;
+          setSelectedEntryId(fallback ? fallback.id : "");
+        }
+        return next;
+      });
+    },
+    [selectedEntryId],
+  );
+
+  const handleCloseAllTabs = useCallback(() => {
+    setOpenTabs([]);
+    setSelectedEntryId("");
+  }, []);
+
+  const readQuery = useQuery({
+    queryKey: [
+      "repowiki",
+      "read",
+      selectedRoot,
+      activeLanguage,
+      selectedEntryId,
+    ],
+    queryFn: () =>
+      fetchRead({
+        rootPath: selectedRoot,
+        entryId: selectedEntryId,
+        language: activeLanguage,
+      }),
+    enabled: Boolean(selectedRoot && selectedEntryId && overview?.initialized),
+    staleTime: 10_000,
+  });
+
+  // Sync tab titles once catalog or full document metadata loads
+  useEffect(() => {
+    setOpenTabs((prev) => {
+      let changed = false;
+      const next = prev.map((tab) => {
+        const resolved =
+          (readQuery.data?.id === tab.id ? readQuery.data.title : undefined) ||
+          entryTitleMap.get(tab.id);
+        if (resolved && resolved !== tab.title) {
+          changed = true;
+          return { ...tab, title: resolved };
+        }
+        return tab;
+      });
+      return changed ? next : prev;
+    });
+  }, [entryTitleMap, readQuery.data?.id, readQuery.data?.title]);
+
+  const searchQuery = useQuery({
+    queryKey: [
+      "repowiki",
+      "search",
+      selectedRoot,
+      activeLanguage,
+      submittedQuery,
+    ],
+    queryFn: () =>
+      fetchSearch({
+        rootPath: selectedRoot,
+        query: submittedQuery,
+        language: activeLanguage,
+      }),
+    enabled: Boolean(
+      selectedRoot && submittedQuery.trim() && overview?.initialized,
+    ),
+  });
+
+  const verifyMutation = useMutation({
+    mutationFn: () =>
+      runVerify({
+        rootPath: selectedRoot,
+        strict: false,
+        language: activeLanguage,
+      }),
+    onSuccess: (res) => {
+      void overviewQuery.refetch();
+      if (res.ok) {
+        toast.show(
+          `校验通过：${res.counts.fresh}/${res.counts.total} fresh，0 errors`,
+          { variant: "success" },
+        );
+      } else {
+        toast.error(
+          `校验发现 ${res.errors} 错误 / ${res.warnings} 警告（${res.counts.stale} stale）`,
+        );
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const cancelMutation = useMutation({
+    mutationFn: (_reason?: "pause" | "cancel") =>
+      cancelJob({ rootPath: selectedRoot, language: activeLanguage }),
+    onSuccess: (_res, reason) => {
+      pendingGenerateAfterInit.current = false;
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "job", selectedRoot, activeLanguage],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "overview", selectedRoot],
+      });
+      toast.show(
+        reason === "pause"
+          ? "已暂停生成，可随时点击「继续生成」从断点续跑"
+          : "已停止当前生成任务",
+        { variant: "warning" },
+      );
+    },
+  });
+
+  const exportMutation = useMutation({
+    mutationFn: () =>
+      exportWiki({
+        rootPath: selectedRoot,
+        language: activeLanguage,
+        format: "markdown",
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        toast.show(`已导出 Markdown 至 ${res.targetDir}`, {
+          variant: "success",
+        });
+      } else {
+        toast.error(res.message);
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const hooksMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      toggleHooks({
+        rootPath: selectedRoot,
+        enabled,
+        mode: "auto",
+        language: activeLanguage,
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        // Optimistically update cached overview so the switch flips immediately
+        queryClient.setQueryData(
+          ["repowiki", "overview", selectedRoot, selectedLanguage],
+          (prev: typeof overview) =>
+            prev
+              ? {
+                  ...prev,
+                  hooksMode: res.mode,
+                  initialized:
+                    res.mode !== "none" ? true : prev.initialized,
+                }
+              : prev,
+        );
+        toast.show(res.message, { variant: "success" });
+      } else {
+        toast.error(res.message);
+      }
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "overview", selectedRoot],
+      });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const installMutation = useMutation({
+    mutationFn: () => installRwiki({ method: "auto" }),
+    onSuccess: async (res) => {
+      if (res.ok) {
+        toast.show(res.message, { variant: "success" });
+        await queryClient.invalidateQueries({ queryKey: ["repowiki"] });
+        await overviewQuery.refetch();
+      } else {
+        toast.error(res.message);
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const handleRefresh = async () => {
+    if (isRefreshing || !selectedRoot) return;
+    setIsRefreshing(true);
+    try {
+      await queryClient.invalidateQueries({
+        queryKey: ["repowiki", "lobby-summaries"],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["repowiki", "summaries"],
+      });
+      const tasks: Promise<unknown>[] = [
+        overviewQuery.refetch(),
+        jobQuery.refetch(),
+      ];
+      if (selectedEntryId) {
+        tasks.push(readQuery.refetch());
+      }
+      await Promise.all(tasks);
+      toast.show("已刷新 Repo Wiki", { variant: "success" });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "刷新失败");
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  const handleToggleAgentCitation = async () => {
+    if (settingsState.status !== "ready") return;
+    const nextValue = !settingsState.values.agentCitationEnabled;
+    const ok = await settingsState.save(
+      { ...settingsState.values, agentCitationEnabled: nextValue },
+      settingsState.revision,
+    );
+    if (ok) {
+      toast.show(
+        nextValue ? "已开启智能体引用" : "已关闭智能体引用",
+        { variant: "success" },
+      );
+    } else {
+      toast.error(settingsState.saveError || "保存设置失败");
+    }
+  };
+
+  // Layer 1: Repo Wiki Lobby (when no project is selected)
+  if (!selectedRoot && !lockedProject) {
+    return (
+      <WikiLobby
+        theme={theme}
+        compact={compact}
+        hostId={hostId}
+        onSelectProject={(rootPath, projectName) => {
+          setSelectedRoot(rootPath);
+          setSelectedProjectName(projectName);
+          setSelectedLanguage("");
+          setSelectedEntryId("");
+          setOpenTabs([]);
+          setSubmittedQuery("");
+          setSearchInput("");
+          setMoreActionsOpen(false);
+          setMobileShowDetail(false);
+        }}
+        onOpenSettings={onOpenSettings}
+      />
+    );
+  }
+
+  const displayProjectName =
+    overview?.projectName || selectedProjectName || "项目";
+  const initialized = Boolean(overview?.initialized);
+  const counts = overview?.counts ?? {
+    total: 0,
+    fresh: 0,
+    stale: 0,
+    unknown: 0,
+    invalid: 0,
+  };
+  const hasEntries = initialized && counts.total > 0;
+  const needsUpdate = hasEntries && (counts.stale > 0 || counts.invalid > 0);
+  const hooksEnabled = Boolean(
+    overview?.hooksMode &&
+      overview.hooksMode !== "none" &&
+      overview.hooksMode !== "off" &&
+      overview.hooksMode !== "disabled",
+  );
+  const agentCitationEnabled =
+    settingsState.status === "ready"
+      ? settingsState.values.agentCitationEnabled
+      : true;
+
+  const stageTitle = (() => {
+    if (isPaused) return "已暂停";
+    if (!isGenerating) return "";
+    if (activeJob?.action === "init") return "初始化中";
+    switch (progress?.stage) {
+      case "initializing":
+        return "初始化中";
+      case "catalog_planning":
+        return progress.catalogDepth > 0
+          ? `生成目录中（第 ${progress.catalogDepth} 级）`
+          : "生成目录中";
+      case "generating":
+        return "生成文档中";
+      default:
+        return "初始化中";
+    }
+  })();
+
+  const cacheHitText =
+    progress && progress.cacheHitRate !== null && progress.inputTokens > 0
+      ? `${(progress.cacheHitRate <= 1 ? progress.cacheHitRate * 100 : progress.cacheHitRate).toFixed(1)}%`
+      : null;
+
+  const visualPercent = (() => {
+    if (progress?.stage === "catalog_planning") {
+      const depth = Math.max(1, progress.catalogDepth || 1);
+      const maxD = Math.max(depth, progress.catalogMaxDepth || 4);
+      return Math.min(32, Math.round(8 + (depth / maxD) * 22));
+    }
+    if (progress && progress.total > 0) {
+      return Math.max(8, Math.min(100, progress.percent));
+    }
+    if (isGenerating) return 10;
+    return 0;
+  })();
+
+  const stageSubtitle = (() => {
+    if (progress?.stage === "catalog_planning") {
+      if (progress.message) return progress.message;
+      if (progress.catalogPlanned > 0) {
+        return `已规划 ${progress.catalogPlanned} 个目录节点，正在逐级展开子目录...`;
+      }
+      return "正在生成第 1 级文档目录结构...";
+    }
+    if (progress && progress.total > 0) {
+      const pct = progress.percent.toFixed(1);
+      if (isPaused) {
+        return `已暂停，已完成 ${progress.completed}/${progress.total} (${pct}%)，可随时从断点继续`;
+      }
+      return `正在生成，已完成 ${progress.completed}/${progress.total} (${pct}%)，处理中 ${progress.running}，失败 ${progress.failed}`;
+    }
+    if (progress?.message) return progress.message;
+    if (activeJob?.action === "init") return "正在初始化 .rwiki 工作区配置...";
+    return "正在初始化分析代码仓库结构...";
+  })();
+
+  const statusPillText = isGenerating
+    ? progress && progress.total > 0
+      ? `正在生成 ${progress.completed}/${progress.total}`
+      : "正在生成..."
+    : isPaused
+      ? `已暂停 ${progress?.completed ?? 0}/${progress?.total ?? 0}`
+      : !hasEntries
+        ? "未生成"
+        : needsUpdate
+          ? "待更新"
+          : "已生成";
+  const statusPillColor = isGenerating
+    ? theme.colors.accent
+    : isPaused
+      ? theme.colors.statusWarning
+      : !hasEntries
+        ? theme.colors.foregroundMuted
+        : counts.invalid > 0
+          ? theme.colors.statusDanger
+          : counts.stale > 0
+            ? theme.colors.statusWarning
+            : theme.colors.statusSuccess;
+
+  const rwikiMissing = Boolean(overview && !overview.rwikiAvailable);
+  const activeLanguageLabel =
+    activeLanguage === "zh-CN" ? "简体中文" : "English";
+  const availableLanguages = overview?.availableLanguages ?? [];
+  const isSecondaryLanguage = Boolean(overview?.isSecondaryLanguage);
+
+  const handlePrimaryGenerateOrUpdate = () => {
+    if (rwikiMissing) {
+      installMutation.mutate();
+      return;
+    }
+    if (isGenerating) return;
+    if (!initialized) {
+      actionMutation.mutate({
+        action: "init",
+        language: activeLanguage,
+        autoGenerate: true,
+      });
+    } else if (isPaused || counts.total === 0) {
+      actionMutation.mutate({ action: "generate", language: activeLanguage });
+    } else {
+      actionMutation.mutate({
+        action: "update",
+        language: activeLanguage,
+        createMissing: true,
+      });
+    }
+  };
+
+  const primaryButtonLabel = rwikiMissing
+    ? installMutation.isPending
+      ? "正在安装 rwiki..."
+      : "一键安装 rwiki"
+    : isGenerating
+      ? `正在执行 ${activeJob?.action ?? "generate"} (${activeLanguageLabel})...`
+      : isPaused
+        ? `继续生成 ${activeLanguageLabel} Repo Wiki`
+        : !initialized
+          ? `初始化并生成 ${activeLanguageLabel} Repo Wiki`
+          : counts.total === 0
+            ? `生成 ${activeLanguageLabel} Repo Wiki`
+            : `更新 ${activeLanguageLabel} Repo Wiki`;
+
+  const showSidebarColumn = compact ? !mobileShowDetail : !sidebarCollapsed;
+  const showDetailColumn = !compact || mobileShowDetail;
+
+  const progressFailedCount =
+    !isGenerating && progress && progress.failed > 0 ? progress.failed : 0;
+  const effectiveTotalFiles =
+    progress && progress.total > counts.total ? progress.total : counts.total;
+  const effectiveFailedFiles = counts.invalid + progressFailedCount;
+
+  const bannerError =
+    activeJob?.status === "failed"
+      ? activeJob.summary
+      : overview?.error ||
+        (overview && !overview.rwikiAvailable
+          ? "未检测到本机 rwiki CLI，请在 Provider 设置中配置可执行路径。"
+          : null);
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {/* Layer 2 Breadcrumb Top Bar: Repo Wiki / <项目名> */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+          gap: 8,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            flex: 1,
+          }}
+        >
+          {!lockedProject && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="返回 Repo Wiki 项目大厅"
+              onPress={() => {
+                setSelectedRoot("");
+                setSelectedProjectName("");
+                setSelectedLanguage("");
+                setSelectedEntryId("");
+                setOpenTabs([]);
+                setSubmittedQuery("");
+                setSearchInput("");
+                setMoreActionsOpen(false);
+              }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingVertical: 2,
+                paddingHorizontal: 4,
+                borderRadius: 6,
+              }}
+            >
+              <Icon
+                name="ChevronLeft"
+                size={15}
+                color={theme.colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  fontSize: 13,
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
+                Repo Wiki
+              </Text>
+            </Pressable>
+          )}
+          {lockedProject && (
+            <Text
+              style={{
+                fontSize: 13,
+                color: theme.colors.foregroundMuted,
+              }}
+            >
+              Repo Wiki
+            </Text>
+          )}
+          <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
+            /
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 13.5,
+              fontWeight: "600",
+              color: theme.colors.foreground,
+              flexShrink: 1,
+            }}
+          >
+            {displayProjectName}
+          </Text>
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {/* Compact Top-Bar Language Switcher (switches between independent per-language wikis) */}
+          <View
+            style={{
+              flexDirection: "row",
+              borderRadius: 7,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              padding: 2,
+              gap: 2,
+            }}
+          >
+            {(
+              [
+                { value: "en", label: "EN" },
+                { value: "zh-CN", label: "中文" },
+              ] as const
+            ).map((opt) => {
+              const active = activeLanguage === opt.value;
+              const generated = availableLanguages.includes(opt.value);
+              return (
+                <Pressable
+                  key={`top-lang-${opt.value}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`切换为 ${opt.label} Wiki`}
+                  onPress={() => handleSelectLanguage(opt.value)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 7,
+                    paddingVertical: 3,
+                    borderRadius: 5,
+                    backgroundColor: active
+                      ? theme.colors.surface2
+                      : "transparent",
+                  }}
+                >
+                  {generated && (
+                    <View
+                      style={{
+                        width: 5,
+                        height: 5,
+                        borderRadius: 2.5,
+                        backgroundColor: theme.colors.statusSuccess,
+                      }}
+                    />
+                  )}
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: active ? "600" : "400",
+                      color: active
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {initialized && !rwikiMissing && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`重新生成全部 ${activeLanguageLabel} Repo Wiki`}
+              disabled={isGenerating || actionMutation.isPending}
+              onPress={() =>
+                actionMutation.mutate({
+                  action: "generate",
+                  language: activeLanguage,
+                  replanCatalog: true,
+                })
+              }
+              style={{
+                height: 30,
+                paddingHorizontal: compact ? 8 : 9,
+                borderRadius: 7,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 5,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                opacity: isGenerating || actionMutation.isPending ? 0.45 : 1,
+              }}
+            >
+              <Icon
+                name="RotateCcw"
+                size={12}
+                color={theme.colors.foregroundMuted}
+              />
+              {!compact && (
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "500",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  重新生成
+                </Text>
+              )}
+            </Pressable>
+          )}
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="刷新 Wiki"
+            disabled={isRefreshing || overviewQuery.isFetching}
+            onPress={() => void handleRefresh()}
+            style={{
+              height: 30,
+              minWidth: 30,
+              paddingHorizontal: isRefreshing ? 8 : 0,
+              borderRadius: 7,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 4,
+              backgroundColor: theme.colors.surface1,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              opacity: isRefreshing || overviewQuery.isFetching ? 0.6 : 1,
+            }}
+          >
+            <Icon
+              name={
+                isRefreshing || overviewQuery.isFetching
+                  ? "Loader"
+                  : "RefreshCw"
+              }
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+            {isRefreshing && (
+              <Text
+                style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+              >
+                刷新中
+              </Text>
+            )}
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="查看运行日志"
+            onPress={() => setLogsModalOpen(true)}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 7,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: theme.colors.surface1,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Icon
+              name="Terminal"
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Provider 设置"
+            onPress={onOpenSettings}
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 7,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: theme.colors.surface1,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+            }}
+          >
+            <Icon
+              name="Settings"
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+          </Pressable>
+
+          {!compact && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                sidebarCollapsed ? "展开左侧目录栏" : "收起左侧目录栏"
+              }
+              onPress={() => setSidebarCollapsed((v) => !v)}
+              style={{
+                width: 30,
+                height: 30,
+                borderRadius: 7,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: sidebarCollapsed
+                  ? theme.colors.surface2
+                  : theme.colors.surface1,
+                borderWidth: 1,
+                borderColor: sidebarCollapsed
+                  ? theme.colors.accent
+                  : theme.colors.border,
+              }}
+            >
+              <Icon
+                name={sidebarCollapsed ? "PanelLeftOpen" : "PanelLeftClose"}
+                size={13}
+                color={
+                  sidebarCollapsed
+                    ? theme.colors.foreground
+                    : theme.colors.foregroundMuted
+                }
+              />
+            </Pressable>
+          )}
+        </View>
+      </View>
+
+      {/* Top Compact Streaming Progress Bar (shown when reading a doc while generation runs — Qoder Screenshot 7) */}
+      {isGenerating && selectedEntryId !== "" && (
+        <View
+          style={{
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+          }}
+        >
+          <View
+            style={{
+              paddingHorizontal: 14,
+              paddingVertical: 8,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <View
+              style={{
+                flex: 1,
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
+              <Icon name="Loader" size={13} color={theme.colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 12,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                {stageTitle}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={{ fontSize: 12, color: theme.colors.foregroundMuted }}
+              >
+                {progress && progress.total > 0
+                  ? `${progress.completed}/${progress.total} (${progress.percent.toFixed(1)}%) · 处理中 ${progress.running}${progress.failed > 0 ? ` · 失败 ${progress.failed}` : ""}`
+                  : stageSubtitle}
+              </Text>
+              {cacheHitText && (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 2,
+                    borderRadius: 5,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color: theme.colors.statusSuccess,
+                    }}
+                  >
+                    缓存命中 {cacheHitText}
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="查看实时日志"
+                onPress={() => setLogsModalOpen(true)}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
+                  日志
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="暂停生成"
+                disabled={cancelMutation.isPending}
+                onPress={() => cancelMutation.mutate("pause")}
+                style={{
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.statusSuccess,
+                  opacity: cancelMutation.isPending ? 0.6 : 1,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  暂停
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="取消任务"
+                disabled={cancelMutation.isPending}
+                onPress={() => cancelMutation.mutate("cancel")}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                  opacity: cancelMutation.isPending ? 0.6 : 1,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  取消
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+          <View
+            style={{
+              height: 2,
+              width: "100%",
+              backgroundColor: theme.colors.surface2,
+            }}
+          >
+            <View
+              style={{
+                height: 2,
+                width: `${visualPercent}%`,
+                backgroundColor: theme.colors.statusSuccess,
+              }}
+            />
+          </View>
+        </View>
+      )}
+
+      {!isGenerating && bannerError && (
+        <View
+          style={{
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.statusDanger,
+            backgroundColor: theme.colors.surface1,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+          }}
+        >
+          <View style={{ flex: 1, gap: 2 }}>
+            <View
+              style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+            >
+              <Icon
+                name="AlertCircle"
+                size={14}
+                color={theme.colors.statusDanger}
+              />
+              <Text
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: "600",
+                  color: theme.colors.statusDanger,
+                }}
+              >
+                知识生成或读取存在异常
+              </Text>
+            </View>
+            <Text
+              numberOfLines={2}
+              style={{ fontSize: 11.5, color: theme.colors.foregroundMuted }}
+            >
+              {bannerError}
+            </Text>
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {rwikiMissing && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="一键安装 rwiki"
+                disabled={installMutation.isPending}
+                onPress={() => installMutation.mutate()}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.accent,
+                  opacity: installMutation.isPending ? 0.6 : 1,
+                }}
+              >
+                <Icon
+                  name={installMutation.isPending ? "Loader" : "Download"}
+                  size={12}
+                  color={theme.colors.accentForeground}
+                />
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  {installMutation.isPending ? "安装中..." : "一键安装 rwiki"}
+                </Text>
+              </Pressable>
+            )}
+            {!rwikiMissing && progressFailedCount > 0 && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="续跑失败词条"
+                disabled={actionMutation.isPending}
+                onPress={() =>
+                  actionMutation.mutate({
+                    action: "generate",
+                    language: activeLanguage,
+                  })
+                }
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.accent,
+                  opacity: actionMutation.isPending ? 0.6 : 1,
+                }}
+              >
+                <Icon
+                  name="RefreshCw"
+                  size={12}
+                  color={theme.colors.accentForeground}
+                />
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  续跑失败词条 ({progressFailedCount})
+                </Text>
+              </Pressable>
+            )}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="查看错误日志"
+              onPress={() => setLogsModalOpen(true)}
+              style={{
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+              }}
+            >
+              <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
+                查看日志
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      {/* Main Split Workspace */}
+      {overviewQuery.isLoading ? (
+        <Loading />
+      ) : (
+        <View
+          style={{
+            flex: 1,
+            flexDirection: compact ? "column" : "row",
+          }}
+        >
+          {/* Left Column: Search + Repo Wiki 概览 Row + Collapsible Tree */}
+          {showSidebarColumn && (
+            <View
+              style={{
+                width: compact ? "100%" : sidebarWidth,
+                flex: compact ? 1 : undefined,
+                backgroundColor: theme.colors.surface0,
+              }}
+            >
+              {/* Search Wiki Pages + Quick Action Icons */}
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: 10,
+                }}
+              >
+                <View
+                  style={{
+                    flex: 1,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    height: 32,
+                    paddingHorizontal: 9,
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  }}
+                >
+                  <Icon
+                    name="Search"
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <TextInput
+                    value={searchInput}
+                    onChangeText={(text) => {
+                      setSearchInput(text);
+                      if (!text.trim()) setSubmittedQuery("");
+                    }}
+                    onSubmitEditing={() =>
+                      setSubmittedQuery(searchInput.trim())
+                    }
+                    placeholder="搜索 Wiki 页面"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={{
+                      flex: 1,
+                      fontSize: 12,
+                      color: theme.colors.foreground,
+                      paddingVertical: 0,
+                    }}
+                  />
+                  {searchInput.length > 0 && (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="清空搜索"
+                      onPress={() => {
+                        setSearchInput("");
+                        setSubmittedQuery("");
+                      }}
+                    >
+                      <Icon
+                        name="X"
+                        size={12}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                  )}
+                </View>
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={primaryButtonLabel}
+                  disabled={isGenerating || installMutation.isPending}
+                  onPress={handlePrimaryGenerateOrUpdate}
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: 7,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    opacity: isGenerating || installMutation.isPending ? 0.5 : 1,
+                  }}
+                >
+                  <Icon
+                    name={rwikiMissing ? "Download" : "Sparkles"}
+                    size={13}
+                    color={theme.colors.foreground}
+                  />
+                </Pressable>
+
+                {displayEntries.length > 0 && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      allTreeCollapsed ? "展开全部目录" : "折叠全部目录"
+                    }
+                    onPress={() =>
+                      setTreeCollapseCmd((prev) => ({
+                        mode: allTreeCollapsed ? "expand" : "collapse",
+                        seq: (prev?.seq ?? 0) + 1,
+                      }))
+                    }
+                    style={{
+                      width: 32,
+                      height: 32,
+                      borderRadius: 7,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    }}
+                  >
+                    <Icon
+                      name={
+                        allTreeCollapsed ? "ChevronsUpDown" : "ChevronsDownUp"
+                      }
+                      size={13}
+                      color={theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                )}
+              </View>
+
+              {/* Highlighted "Repo Wiki 概览" Navigation Row */}
+              <View style={{ paddingHorizontal: 10, paddingBottom: 6 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Repo Wiki 概览"
+                  onPress={() => {
+                    setSelectedEntryId("");
+                    setMobileShowDetail(true);
+                  }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    backgroundColor:
+                      selectedEntryId === ""
+                        ? theme.colors.surface2
+                        : "transparent",
+                    gap: 8,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 7,
+                      flex: 1,
+                    }}
+                  >
+                    <Icon
+                      name="BookOpen"
+                      size={14}
+                      color={theme.colors.foreground}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 13,
+                        fontWeight: "600",
+                        color: theme.colors.foreground,
+                      }}
+                    >
+                      Repo Wiki 概览
+                    </Text>
+                  </View>
+
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color: statusPillColor,
+                    }}
+                  >
+                    {statusPillText}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {/* Tree Directory OR Search Hits */}
+              <ScrollView
+                style={{ flex: 1 }}
+                contentContainerStyle={{
+                  paddingHorizontal: 8,
+                  paddingBottom: 20,
+                  gap: 4,
+                }}
+              >
+                {submittedQuery ? (
+                  <View style={{ gap: 6, paddingHorizontal: 4 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: "600",
+                          color: theme.colors.foregroundMuted,
+                        }}
+                      >
+                        搜索结果（{searchQuery.data?.hits.length ?? 0}）
+                      </Text>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="返回目录树"
+                        onPress={() => {
+                          setSearchInput("");
+                          setSubmittedQuery("");
+                        }}
+                      >
+                        <Text
+                          style={{ fontSize: 11, color: theme.colors.accent }}
+                        >
+                          清除
+                        </Text>
+                      </Pressable>
+                    </View>
+
+                    {searchQuery.isLoading ? (
+                      <Loading />
+                    ) : (searchQuery.data?.hits.length ?? 0) === 0 ? (
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          color: theme.colors.foregroundMuted,
+                          paddingVertical: 10,
+                        }}
+                      >
+                        未找到与「{submittedQuery}」匹配的条目
+                      </Text>
+                    ) : (
+                      searchQuery.data!.hits.map((hit) => {
+                        const active = hit.id === selectedEntryId;
+                        return (
+                          <Pressable
+                            key={hit.id}
+                            accessibilityRole="button"
+                            accessibilityLabel={hit.title}
+                            onPress={() => handleOpenEntry(hit.id, hit.title)}
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 7,
+                              borderRadius: 6,
+                              backgroundColor: active
+                                ? theme.colors.surface2
+                                : "transparent",
+                              gap: 3,
+                            }}
+                          >
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: active ? "600" : "500",
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              {hit.title}
+                            </Text>
+                            {hit.snippets[0]?.snippet ? (
+                              <Text
+                                numberOfLines={2}
+                                style={{
+                                  fontSize: 11,
+                                  color: theme.colors.foregroundMuted,
+                                }}
+                              >
+                                {hit.snippets[0].snippet}
+                              </Text>
+                            ) : null}
+                          </Pressable>
+                        );
+                      })
+                    )}
+                  </View>
+                ) : displayEntries.length > 0 ? (
+                  <WikiTree
+                    entries={displayEntries}
+                    selectedEntryId={selectedEntryId}
+                    language={activeLanguage}
+                    filterText={searchInput}
+                    collapseCommand={treeCollapseCmd}
+                    taskStatusMap={showLiveTasks ? taskStatusMap : undefined}
+                    existingEntryIds={showLiveTasks ? existingEntryIds : undefined}
+                    orderMap={orderMap.size > 0 ? orderMap : undefined}
+                    theme={theme}
+                    onSelectEntry={(id) => handleOpenEntry(id)}
+                    onRetryEntry={handleGenerateSingleEntry}
+                    onAllCollapsedChange={setAllTreeCollapsed}
+                  />
+                ) : (
+                  <View
+                    style={{
+                      paddingVertical: 48,
+                      paddingHorizontal: 14,
+                      alignItems: "center",
+                      gap: 6,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12.5,
+                        color: theme.colors.foregroundMuted,
+                        textAlign: "center",
+                      }}
+                    >
+                      {isGenerating
+                        ? "还没有可读取的 Wiki 页面"
+                        : initialized
+                          ? `当前 ${activeLanguageLabel} 知识库暂无条目，点击右侧生成。`
+                          : `尚未生成 ${activeLanguageLabel} Wiki，点击右侧一键生成。`}
+                    </Text>
+                    {isGenerating && (
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          color: theme.colors.foregroundMuted,
+                          opacity: 0.75,
+                          textAlign: "center",
+                        }}
+                      >
+                        {stageTitle === "生成目录中"
+                          ? "正在规划目录结构..."
+                          : "正在初始化分析代码仓库..."}
+                      </Text>
+                    )}
+                  </View>
+                )}
+              </ScrollView>
+            </View>
+          )}
+
+          {/* Draggable Vertical Splitter Handle (wide desktop/tablet layout) */}
+          {!compact && !sidebarCollapsed && (
+            <View
+              {...splitterPanResponder.panHandlers}
+              accessibilityLabel="拖动调整 Wiki 目录栏宽度"
+              style={{
+                width: 10,
+                marginHorizontal: -5,
+                zIndex: 10,
+                alignItems: "center",
+                justifyContent: "center",
+                cursor: "pointer",
+              }}
+            >
+              <View
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: 0,
+                  width: isResizing ? 2 : 1,
+                  backgroundColor: isResizing
+                    ? theme.colors.accent
+                    : theme.colors.border,
+                }}
+              />
+              <View
+                style={{
+                  width: 3,
+                  height: 28,
+                  borderRadius: 2,
+                  backgroundColor: isResizing
+                    ? theme.colors.accent
+                    : theme.colors.surface2,
+                }}
+              />
+            </View>
+          )}
+
+          {/* Right Column: Qoder Centered "Repo Wiki 概览" Card OR Document Reader */}
+          {showDetailColumn && (
+            <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+              {compact && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="返回 Wiki 目录"
+                  onPress={() => setMobileShowDetail(false)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 14,
+                    paddingVertical: 8,
+                    borderBottomWidth: 1,
+                    borderBottomColor: theme.colors.border,
+                  }}
+                >
+                  <Icon
+                    name="ChevronLeft"
+                    size={15}
+                    color={theme.colors.accent}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: "600",
+                      color: theme.colors.accent,
+                    }}
+                  >
+                    返回目录
+                  </Text>
+                </Pressable>
+              )}
+
+              {/* Multi-Tab Document Bar (Qoder style) */}
+              {openTabs.length > 0 && (
+                <WikiTabBar
+                  tabs={openTabs}
+                  activeEntryId={selectedEntryId}
+                  theme={theme}
+                  onSelectTab={(id) => handleOpenEntry(id)}
+                  onCloseTab={handleCloseTab}
+                  onCloseAllTabs={handleCloseAllTabs}
+                />
+              )}
+
+              {selectedEntryId === "" ? (
+                /* Qoder Screen 2, 3, 4, 5: Centered Repo Wiki 概览 (Live Progressive Generation Card OR Ready Overview) */
+                <View style={{ flex: 1 }}>
+                  {(isGenerating || isPaused || !hasEntries) && (
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 8,
+                        paddingHorizontal: 16,
+                        paddingVertical: 9,
+                        borderBottomWidth: 1,
+                        borderBottomColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface1,
+                      }}
+                    >
+                      <Icon
+                        name="Sparkles"
+                        size={13}
+                        color={theme.colors.accent}
+                      />
+                      <Text
+                        style={{
+                          flex: 1,
+                          fontSize: 12,
+                          color: theme.colors.accent,
+                        }}
+                      >
+                        Repo Wiki（供你阅读）和知识卡片（供智能体使用）会基于当前代码库一同生成并持续更新。
+                      </Text>
+                    </View>
+                  )}
+
+                  <ScrollView
+                    style={{ flex: 1 }}
+                    contentContainerStyle={{
+                      flexGrow: 1,
+                      justifyContent: "center",
+                      alignItems: "center",
+                      paddingHorizontal: compact ? 16 : 32,
+                      paddingVertical: 36,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: "100%",
+                        maxWidth: 460,
+                        alignItems: "center",
+                        gap: 16,
+                      }}
+                    >
+                      {/* Centered Icon + Heading */}
+                      <View style={{ alignItems: "center", gap: 12 }}>
+                        <View
+                          style={{
+                            width: 48,
+                            height: 48,
+                            borderRadius: 12,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          <Icon
+                            name="BookOpen"
+                            size={22}
+                            color={theme.colors.foreground}
+                          />
+                        </View>
+                        <Text
+                          style={{
+                            fontSize: 18,
+                            fontWeight: "700",
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          Repo Wiki 概览
+                        </Text>
+                      </View>
+
+                      {isGenerating || isPaused ? (
+                        /* Qoder Progressive Staged Progress Card (Initializing -> Catalog Planning -> Generating / Paused) */
+                        <>
+                          <View
+                            style={{
+                              width: "100%",
+                              borderRadius: 12,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface1,
+                              paddingHorizontal: 16,
+                              paddingVertical: 15,
+                              gap: 12,
+                            }}
+                          >
+                            {/* Stage Header + Live Cache Hit Badge */}
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              }}
+                            >
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 7,
+                                }}
+                              >
+                                <Icon
+                                  name={isPaused ? "AlertTriangle" : "Loader"}
+                                  size={14}
+                                  color={
+                                    isPaused
+                                      ? theme.colors.statusWarning
+                                      : theme.colors.foreground
+                                  }
+                                />
+                                <Text
+                                  style={{
+                                    fontSize: 14,
+                                    fontWeight: "600",
+                                    color: theme.colors.foreground,
+                                  }}
+                                >
+                                  {stageTitle}
+                                </Text>
+                              </View>
+
+                              {cacheHitText && (
+                                <View
+                                  style={{
+                                    paddingHorizontal: 7,
+                                    paddingVertical: 2,
+                                    borderRadius: 6,
+                                    backgroundColor: theme.colors.surface2,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 11,
+                                      fontWeight: "600",
+                                      color: theme.colors.statusSuccess,
+                                    }}
+                                  >
+                                    缓存命中 {cacheHitText}
+                                  </Text>
+                                </View>
+                              )}
+                            </View>
+
+                            {/* Subtitle Counter */}
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                color: theme.colors.foregroundMuted,
+                                lineHeight: 18,
+                              }}
+                            >
+                              {stageSubtitle}
+                            </Text>
+
+                            {/* Green Progress Bar */}
+                            <View
+                              style={{
+                                width: "100%",
+                                height: 4,
+                                borderRadius: 2,
+                                backgroundColor: theme.colors.surface2,
+                                overflow: "hidden",
+                              }}
+                            >
+                              <View
+                                style={{
+                                  height: 4,
+                                  borderRadius: 2,
+                                  width: `${visualPercent}%`,
+                                  backgroundColor: isPaused
+                                    ? theme.colors.statusWarning
+                                    : theme.colors.statusSuccess,
+                                }}
+                              />
+                            </View>
+
+                            <View
+                              style={{
+                                height: 1,
+                                backgroundColor: theme.colors.border,
+                                marginTop: 2,
+                              }}
+                            />
+
+                            {/* Row: 语言 */}
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 13,
+                                  color: theme.colors.foregroundMuted,
+                                }}
+                              >
+                                语言
+                              </Text>
+                              <Text
+                                style={{
+                                  fontSize: 13,
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {activeLanguageLabel}
+                              </Text>
+                            </View>
+
+                            {/* Row: 任务目标 (commit / branch) */}
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 13,
+                                  color: theme.colors.foregroundMuted,
+                                }}
+                              >
+                                任务目标
+                              </Text>
+                              <Text
+                                style={{
+                                  fontSize: 13,
+                                  fontFamily: "monospace",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {progress?.commit ||
+                                  progress?.branch ||
+                                  displayProjectName}
+                              </Text>
+                            </View>
+
+                            {/* Row: 执行模型 (when known) */}
+                            {progress?.model ? (
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 10,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 13,
+                                    color: theme.colors.foregroundMuted,
+                                  }}
+                                >
+                                  执行模型
+                                </Text>
+                                <Text
+                                  numberOfLines={1}
+                                  style={{
+                                    fontSize: 12.5,
+                                    color: theme.colors.foregroundMuted,
+                                    maxWidth: 260,
+                                  }}
+                                >
+                                  {progress.executor
+                                    ? `${progress.executor} / `
+                                    : ""}
+                                  {progress.model}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+
+                          {/* Qoder Action Row: [暂停] [取消] OR [继续生成] [查看日志] */}
+                          <View
+                            style={{
+                              width: "100%",
+                              flexDirection: "row",
+                              gap: 10,
+                            }}
+                          >
+                            {isGenerating ? (
+                              <>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel="暂停生成"
+                                  disabled={cancelMutation.isPending}
+                                  onPress={() => cancelMutation.mutate("pause")}
+                                  style={{
+                                    flex: 1,
+                                    paddingVertical: 10,
+                                    borderRadius: 9,
+                                    backgroundColor: theme.colors.statusSuccess,
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    opacity: cancelMutation.isPending ? 0.6 : 1,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 13,
+                                      fontWeight: "600",
+                                      color: theme.colors.accentForeground,
+                                    }}
+                                  >
+                                    暂停
+                                  </Text>
+                                </Pressable>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel="取消生成"
+                                  disabled={cancelMutation.isPending}
+                                  onPress={() => cancelMutation.mutate("cancel")}
+                                  style={{
+                                    flex: 1,
+                                    paddingVertical: 10,
+                                    borderRadius: 9,
+                                    borderWidth: 1,
+                                    borderColor: theme.colors.border,
+                                    backgroundColor: theme.colors.surface1,
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    opacity: cancelMutation.isPending ? 0.6 : 1,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 13,
+                                      fontWeight: "500",
+                                      color: theme.colors.foreground,
+                                    }}
+                                  >
+                                    取消
+                                  </Text>
+                                </Pressable>
+                              </>
+                            ) : (
+                              <>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel="继续生成"
+                                  disabled={actionMutation.isPending}
+                                  onPress={() =>
+                                    actionMutation.mutate({
+                                      action: "generate",
+                                      language: activeLanguage,
+                                    })
+                                  }
+                                  style={{
+                                    flex: 1,
+                                    paddingVertical: 10,
+                                    borderRadius: 9,
+                                    backgroundColor: theme.colors.statusSuccess,
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    opacity: actionMutation.isPending ? 0.6 : 1,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 13,
+                                      fontWeight: "600",
+                                      color: theme.colors.accentForeground,
+                                    }}
+                                  >
+                                    继续生成
+                                  </Text>
+                                </Pressable>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel="重新生成全部 Repo Wiki"
+                                  disabled={actionMutation.isPending}
+                                  onPress={() =>
+                                    actionMutation.mutate({
+                                      action: "generate",
+                                      language: activeLanguage,
+                                      replanCatalog: true,
+                                    })
+                                  }
+                                  style={{
+                                    paddingVertical: 10,
+                                    paddingHorizontal: 14,
+                                    borderRadius: 9,
+                                    borderWidth: 1,
+                                    borderColor: theme.colors.border,
+                                    backgroundColor: theme.colors.surface2,
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    gap: 5,
+                                    opacity: actionMutation.isPending ? 0.6 : 1,
+                                  }}
+                                >
+                                  <Icon
+                                    name="RotateCcw"
+                                    size={12}
+                                    color={theme.colors.foreground}
+                                  />
+                                  <Text
+                                    style={{
+                                      fontSize: 13,
+                                      fontWeight: "500",
+                                      color: theme.colors.foreground,
+                                    }}
+                                  >
+                                    重新生成
+                                  </Text>
+                                </Pressable>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel="查看运行日志"
+                                  onPress={() => setLogsModalOpen(true)}
+                                  style={{
+                                    flex: 1,
+                                    paddingVertical: 10,
+                                    borderRadius: 9,
+                                    borderWidth: 1,
+                                    borderColor: theme.colors.border,
+                                    backgroundColor: theme.colors.surface1,
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 13,
+                                      fontWeight: "500",
+                                      color: theme.colors.foreground,
+                                    }}
+                                  >
+                                    查看日志
+                                  </Text>
+                                </Pressable>
+                              </>
+                            )}
+                          </View>
+
+                          {isGenerating && (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel="查看实时运行日志"
+                              onPress={() => setLogsModalOpen(true)}
+                              style={{ paddingVertical: 4 }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 12,
+                                  color: theme.colors.foregroundMuted,
+                                }}
+                              >
+                                查看实时运行日志 →
+                              </Text>
+                            </Pressable>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          {/* Info Card */}
+                          <View
+                            style={{
+                              width: "100%",
+                              borderRadius: 12,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface1,
+                              paddingHorizontal: 16,
+                              paddingVertical: 14,
+                              gap: 14,
+                            }}
+                          >
+                      {/* Row 1: 语言 */}
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          语言
+                        </Text>
+
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            borderRadius: 7,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface0,
+                            padding: 2,
+                            gap: 2,
+                          }}
+                        >
+                          {(
+                            [
+                              { value: "en", label: "English" },
+                              { value: "zh-CN", label: "简体中文" },
+                            ] as const
+                          ).map((opt) => {
+                            const active = activeLanguage === opt.value;
+                            const generated = availableLanguages.includes(
+                              opt.value,
+                            );
+                            return (
+                              <Pressable
+                                key={opt.value}
+                                accessibilityRole="button"
+                                accessibilityLabel={`切换至 ${opt.label} Wiki`}
+                                onPress={() => handleSelectLanguage(opt.value)}
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 5,
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 4,
+                                  borderRadius: 5,
+                                  backgroundColor: active
+                                    ? theme.colors.surface2
+                                    : "transparent",
+                                }}
+                              >
+                                {generated && (
+                                  <View
+                                    style={{
+                                      width: 6,
+                                      height: 6,
+                                      borderRadius: 3,
+                                      backgroundColor:
+                                        theme.colors.statusSuccess,
+                                    }}
+                                  />
+                                )}
+                                <Text
+                                  style={{
+                                    fontSize: 12,
+                                    fontWeight: active ? "600" : "400",
+                                    color: active
+                                      ? theme.colors.foreground
+                                      : theme.colors.foregroundMuted,
+                                  }}
+                                >
+                                  {opt.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+
+                      <View
+                        style={{
+                          height: 1,
+                          backgroundColor: theme.colors.border,
+                        }}
+                      />
+
+                      {/* Row 2: 生成状态 */}
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          生成状态
+                        </Text>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
+                          }}
+                        >
+                          <Icon
+                            name={
+                              isJobRunning
+                                ? "Loader"
+                                : hasEntries && !needsUpdate
+                                  ? "Check"
+                                  : hasEntries
+                                    ? "AlertTriangle"
+                                    : "Circle"
+                            }
+                            size={13}
+                            color={statusPillColor}
+                          />
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              fontWeight: "600",
+                              color: statusPillColor,
+                            }}
+                          >
+                            {statusPillText}
+                          </Text>
+                        </View>
+                      </View>
+
+                      {/* Row 3: Wiki 文件 */}
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          Wiki 文件
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {counts.fresh}/{effectiveTotalFiles} 已完成，
+                          {effectiveFailedFiles} 失败
+                          {counts.stale > 0 ? `，${counts.stale} 待更新` : ""}
+                        </Text>
+                      </View>
+
+                      {/* Row 4: 更新时间 */}
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          更新时间
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {hasEntries
+                            ? formatZhDateTime(overview?.updatedAt) || "已就绪"
+                            : "尚未生成"}
+                        </Text>
+                      </View>
+                    </View>
+
+                    {/* Primary Generate / Update / Install CTA + Quick Regenerate */}
+                    <View
+                      style={{
+                        width: "100%",
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={primaryButtonLabel}
+                        disabled={
+                          isJobRunning ||
+                          actionMutation.isPending ||
+                          installMutation.isPending
+                        }
+                        onPress={handlePrimaryGenerateOrUpdate}
+                        style={{
+                          flex: 1,
+                          paddingVertical: 10,
+                          paddingHorizontal: 14,
+                          borderRadius: 9,
+                          backgroundColor: theme.colors.accent,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: 8,
+                          opacity:
+                            isJobRunning ||
+                            actionMutation.isPending ||
+                            installMutation.isPending
+                              ? 0.55
+                              : 1,
+                        }}
+                      >
+                        <Icon
+                          name={
+                            rwikiMissing
+                              ? installMutation.isPending
+                                ? "Loader"
+                                : "Download"
+                              : initialized
+                                ? "RefreshCw"
+                                : "Sparkles"
+                          }
+                          size={14}
+                          color={theme.colors.accentForeground}
+                        />
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            fontWeight: "600",
+                            color: theme.colors.accentForeground,
+                          }}
+                        >
+                          {primaryButtonLabel}
+                        </Text>
+                      </Pressable>
+
+                      {initialized && !rwikiMissing && (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="重新生成全部 Repo Wiki"
+                          disabled={
+                            isJobRunning ||
+                            actionMutation.isPending ||
+                            installMutation.isPending
+                          }
+                          onPress={() =>
+                            actionMutation.mutate({
+                              action: "generate",
+                              language: activeLanguage,
+                              replanCatalog: true,
+                            })
+                          }
+                          style={{
+                            paddingVertical: 10,
+                            paddingHorizontal: 14,
+                            borderRadius: 9,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface2,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: 6,
+                            opacity:
+                              isJobRunning ||
+                              actionMutation.isPending ||
+                              installMutation.isPending
+                                ? 0.5
+                                : 1,
+                          }}
+                        >
+                          <Icon
+                            name="RotateCcw"
+                            size={13}
+                            color={theme.colors.foreground}
+                          />
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              fontWeight: "500",
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            重新生成
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+
+                    {/* "更多操作 ▾" Collapsible Drawer (Qoder Screen 3) */}
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="更多操作"
+                      onPress={() => setMoreActionsOpen((v) => !v)}
+                      style={{
+                        width: "100%",
+                        paddingVertical: 9,
+                        paddingHorizontal: 14,
+                        borderRadius: 9,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface1,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 13,
+                          fontWeight: "500",
+                          color: theme.colors.foreground,
+                        }}
+                      >
+                        更多操作
+                      </Text>
+                      <Icon
+                        name={moreActionsOpen ? "ChevronUp" : "ChevronDown"}
+                        size={14}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+
+                    {moreActionsOpen && (
+                      <View
+                        style={{
+                          width: "100%",
+                          borderRadius: 12,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                          paddingVertical: 6,
+                          paddingHorizontal: 14,
+                        }}
+                      >
+                        {/* 导出到 */}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="导出到 .rwiki/export"
+                          disabled={!initialized || exportMutation.isPending}
+                          onPress={() => exportMutation.mutate()}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 10,
+                            opacity:
+                              !initialized || exportMutation.isPending
+                                ? 0.45
+                                : 1,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {exportMutation.isPending ? "导出中..." : "导出到"}
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              color: theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {isSecondaryLanguage
+                              ? `.rwiki/export-${activeLanguage}`
+                              : ".rwiki/export"}
+                          </Text>
+                        </Pressable>
+
+                        {/* 重新全量生成 */}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="重新全量生成"
+                          disabled={!initialized || isJobRunning}
+                          onPress={() =>
+                            actionMutation.mutate({
+                              action: "generate",
+                              language: activeLanguage,
+                              replanCatalog: true,
+                            })
+                          }
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 10,
+                            opacity: !initialized || isJobRunning ? 0.45 : 1,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            重新全量生成
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              color: theme.colors.foregroundMuted,
+                            }}
+                          >
+                            rwiki generate
+                          </Text>
+                        </Pressable>
+
+                        {/* 校验知识库 */}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="校验知识库"
+                          disabled={!initialized || verifyMutation.isPending}
+                          onPress={() => verifyMutation.mutate()}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 10,
+                            opacity:
+                              !initialized || verifyMutation.isPending
+                                ? 0.45
+                                : 1,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {verifyMutation.isPending
+                              ? "校验中..."
+                              : "校验知识库"}
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              color: theme.colors.foregroundMuted,
+                            }}
+                          >
+                            rwiki verify
+                          </Text>
+                        </Pressable>
+
+                        <View
+                          style={{
+                            height: 1,
+                            backgroundColor: theme.colors.border,
+                            marginVertical: 4,
+                          }}
+                        />
+
+                        {/* 自动更新 (Git Hooks) */}
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 10,
+                            gap: 10,
+                          }}
+                        >
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <Text
+                              style={{
+                                fontSize: 13,
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              自动更新
+                            </Text>
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                color: theme.colors.foregroundMuted,
+                              }}
+                            >
+                              {isSecondaryLanguage
+                                ? "开启后将在主仓库安装 Git Hooks（当前查看的是第二语言）"
+                                : initialized
+                                  ? `Git 提交后自动触发 rwiki hooks${hooksEnabled ? `（${overview?.hooksMode}）` : ""}`
+                                  : "开启时将自动初始化 .rwiki 并安装 Git Hooks"}
+                            </Text>
+                          </View>
+                          <PillToggle
+                            value={hooksEnabled}
+                            disabled={hooksMutation.isPending}
+                            theme={theme}
+                            accessibilityLabel="切换自动更新 Git Hooks"
+                            onPress={() => {
+                              if (rwikiMissing) {
+                                toast.error("请先点击「一键安装 rwiki」后再开启自动更新");
+                                return;
+                              }
+                              hooksMutation.mutate(!hooksEnabled);
+                            }}
+                          />
+                        </View>
+
+                        {/* 智能体引用 */}
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 10,
+                            gap: 10,
+                          }}
+                        >
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <Text
+                              style={{
+                                fontSize: 13,
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              智能体引用
+                            </Text>
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                color: theme.colors.foregroundMuted,
+                              }}
+                            >
+                              打开会话时自动引导 Agent 优先读取 .rwiki 知识库
+                            </Text>
+                          </View>
+                          <PillToggle
+                            value={agentCitationEnabled}
+                            disabled={settingsState.status !== "ready"}
+                            theme={theme}
+                            accessibilityLabel="切换智能体引用"
+                            onPress={() => void handleToggleAgentCitation()}
+                          />
+                        </View>
+
+                        <View
+                          style={{
+                            height: 1,
+                            backgroundColor: theme.colors.border,
+                            marginVertical: 4,
+                          }}
+                        />
+
+                        {/* 查看运行日志 & Provider 设置 */}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="查看运行日志"
+                          onPress={() => setLogsModalOpen(true)}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 10,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            查看运行日志
+                          </Text>
+                          <Icon
+                            name="Terminal"
+                            size={14}
+                            color={theme.colors.foregroundMuted}
+                          />
+                        </Pressable>
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Provider 设置"
+                          onPress={onOpenSettings}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 10,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            Provider 设置
+                          </Text>
+                          <Icon
+                            name="Settings"
+                            size={14}
+                            color={theme.colors.foregroundMuted}
+                          />
+                        </Pressable>
+                      </View>
+                    )}
+                        </>
+                      )}
+                    </View>
+                  </ScrollView>
+                </View>
+              ) : readQuery.isLoading ? (
+                <Loading />
+              ) : readQuery.isError ? (
+                <View style={{ padding: 24, gap: 8 }}>
+                  <Text
+                    style={{
+                      fontSize: 14,
+                      fontWeight: "600",
+                      color: theme.colors.statusDanger,
+                    }}
+                  >
+                    无法读取条目：{selectedEntryId}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      color: theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {readQuery.error instanceof Error
+                      ? readQuery.error.message
+                      : String(readQuery.error)}
+                  </Text>
+                </View>
+              ) : readQuery.data ? (
+                <WikiReader
+                  doc={readQuery.data}
+                  orderedEntries={orderedEntries}
+                  existingEntryIds={existingEntryIds}
+                  isJobRunning={isGenerating}
+                  compact={compact}
+                  theme={theme}
+                  onSelectEntry={(id) => handleOpenEntry(id)}
+                  onGenerateSingleEntry={handleGenerateSingleEntry}
+                />
+              ) : null}
+            </View>
+          )}
+        </View>
+      )}
+
+      {/* Logs Modal */}
+      <Modal
+        title="Repo Wiki 运行日志"
+        open={logsModalOpen}
+        onOpenChange={setLogsModalOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 14 }}>
+            {activeJob && (
+              <View
+                style={{
+                  padding: 12,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  gap: 6,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: "600",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  最近任务：rwiki {activeJob.action}（{activeJob.status}）
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 12,
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  {activeJob.summary}
+                </Text>
+                {activeJob.outputTail ? (
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      color: theme.colors.foreground,
+                      fontFamily: "monospace",
+                    }}
+                  >
+                    {activeJob.outputTail}
+                  </Text>
+                ) : null}
+              </View>
+            )}
+
+            <View style={{ gap: 6 }}>
+              <Text
+                style={{
+                  fontSize: 13,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                历史运行记录（.rwiki/runs）
+              </Text>
+              {(overview?.runs.length ?? 0) === 0 ? (
+                <Text
+                  style={{
+                    fontSize: 12,
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  暂无历史运行记录
+                </Text>
+              ) : (
+                overview!.runs.map((run) => (
+                  <View
+                    key={run.id}
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: "600",
+                          color: theme.colors.foreground,
+                        }}
+                      >
+                        {run.command || "run"} · {run.id}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          color: theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {run.executor || "-"}
+                        {run.model ? ` / ${run.model}` : ""} ·{" "}
+                        {formatZhDateTime(run.startedAt) || run.startedAt || ""}
+                      </Text>
+                    </View>
+                    <Text
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: "600",
+                        color:
+                          run.status === "succeeded" || run.status === "ok"
+                            ? theme.colors.statusSuccess
+                            : run.status === "failed"
+                              ? theme.colors.statusDanger
+                              : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {run.status || "unknown"}
+                    </Text>
+                  </View>
+                ))
+              )}
+            </View>
+
+            {(jobQuery.data?.latestRunLogs.length ?? 0) > 0 && (
+              <View style={{ gap: 6 }}>
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: "600",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  最新运行事件日志
+                </Text>
+                <View
+                  style={{
+                    padding: 10,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    gap: 4,
+                  }}
+                >
+                  {jobQuery.data!.latestRunLogs.map((line, i) => (
+                    <Text
+                      key={i}
+                      style={{
+                        fontSize: 11,
+                        color: theme.colors.foregroundMuted,
+                        fontFamily: "monospace",
+                      }}
+                    >
+                      {line}
+                    </Text>
+                  ))}
+                </View>
+              </View>
+            )}
+          </View>
+        </Modal.Content>
+      </Modal>
+    </View>
+  );
+}
+
+/** Workspace / Explorer Panel wrapper: always resolves to the parent Project's Wiki. */
+export function WorkspaceWikiPanel({
+  theme,
+  layout,
+  host,
+  workspaceId,
+  onOpenSettings,
+}: Pick<
+  PluginWorkspacePanelProps,
+  "theme" | "layout" | "host" | "workspaceId"
+> & { onOpenSettings(): void }) {
+  const ws = useWorkspace(workspaceId, (item) => ({
+    projectRootPath: item.projectRootPath || item.directory,
+    projectName: item.projectDisplayName || item.title || item.name,
+  }));
+
+  if (!ws?.projectRootPath) {
+    return <Loading />;
+  }
+
+  return (
+    <WikiView
+      theme={theme}
+      compact={layout.compact}
+      hostId={host.id}
+      initialRootPath={ws.projectRootPath}
+      initialProjectName={ws.projectName}
+      lockedProject
+      onOpenSettings={onOpenSettings}
+    />
+  );
+}

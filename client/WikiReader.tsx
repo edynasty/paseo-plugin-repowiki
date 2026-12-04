@@ -1,0 +1,1268 @@
+import type { PluginTheme, RpcOutput } from "@getpaseo/plugin";
+import {
+  copyText,
+  Icon,
+  Markdown,
+  ScrollView,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  Pressable,
+  type ScrollView as NativeScrollView,
+  Text,
+  View,
+} from "react-native";
+import type { WikiCatalogEntry, wikiReadRpc } from "../shared/rpc";
+import { formatZhDateTime, freshnessColor } from "./format";
+
+export type WikiDocument = RpcOutput<typeof wikiReadRpc>;
+
+export interface WikiTab {
+  id: string;
+  title: string;
+}
+
+interface ParsedHeading {
+  id: string;
+  level: number;
+  text: string;
+}
+
+interface MarkdownChunk {
+  key: string;
+  headingId?: string;
+  markdown: string;
+}
+
+function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/_([^_]+)_/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\s+#+\s*$/, "")
+    .trim();
+}
+
+/**
+ * Splits a Markdown document into heading-anchored chunks (ignoring `#` inside
+ * fenced code blocks) so each heading can register its exact Y-offset in RN.
+ */
+function parseMarkdownSections(content: string): {
+  headings: ParsedHeading[];
+  chunks: MarkdownChunk[];
+  hasExplicitToc: boolean;
+} {
+  const lines = content.split(/\r?\n/);
+  const headings: ParsedHeading[] = [];
+  const chunks: MarkdownChunk[] = [];
+
+  let currentLines: string[] = [];
+  let currentHeadingId: string | undefined;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let chunkIndex = 0;
+
+  const flush = () => {
+    const md = currentLines.join("\n").trim();
+    if (md) {
+      chunks.push({
+        key: currentHeadingId
+          ? `sec-${currentHeadingId}`
+          : `pre-${chunkIndex++}`,
+        headingId: currentHeadingId,
+        markdown: md,
+      });
+    }
+    currentLines = [];
+  };
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0]!;
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+      }
+      currentLines.push(line);
+      continue;
+    }
+
+    if (!inFence) {
+      const headingMatch = line.match(/^(#{1,4})\s+(.+?)\s*$/);
+      if (headingMatch) {
+        flush();
+        const level = headingMatch[1]!.length;
+        const cleanText = stripInlineMarkdown(headingMatch[2]!);
+        const id = `h-${headings.length}-${cleanText
+          .toLowerCase()
+          .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "-")
+          .replace(/^-|-$/g, "")}`;
+        headings.push({ id, level, text: cleanText });
+        currentHeadingId = id;
+        currentLines.push(line);
+        continue;
+      }
+    }
+
+    currentLines.push(line);
+  }
+
+  flush();
+
+  const hasExplicitToc = headings.some((h) => {
+    const lower = h.text.toLowerCase();
+    return lower === "目录" || lower === "table of contents" || lower === "toc";
+  });
+
+  return { headings, chunks, hasExplicitToc };
+}
+
+export function WikiTabBar({
+  tabs,
+  activeEntryId,
+  theme,
+  onSelectTab,
+  onCloseTab,
+  onCloseAllTabs,
+}: {
+  tabs: readonly WikiTab[];
+  activeEntryId: string;
+  theme: PluginTheme;
+  onSelectTab(entryId: string): void;
+  onCloseTab(entryId: string): void;
+  onCloseAllTabs(): void;
+}) {
+  if (tabs.length === 0) return null;
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        borderBottomWidth: 1,
+        borderBottomColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        minHeight: 38,
+      }}
+    >
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={{ flex: 1 }}
+        contentContainerStyle={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: 8,
+          paddingVertical: 4,
+          gap: 4,
+        }}
+      >
+        {tabs.map((tab) => {
+          const active = tab.id === activeEntryId;
+          return (
+            <View
+              key={tab.id}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                borderRadius: 7,
+                borderWidth: 1,
+                borderColor: active ? theme.colors.border : "transparent",
+                backgroundColor: active
+                  ? theme.colors.surface2
+                  : "transparent",
+                paddingLeft: 9,
+                paddingRight: 5,
+                paddingVertical: 4,
+                gap: 6,
+                maxWidth: 230,
+              }}
+            >
+              <Pressable
+                accessibilityRole="tab"
+                accessibilityLabel={`切换到 ${tab.title}`}
+                onPress={() => onSelectTab(tab.id)}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  flexShrink: 1,
+                }}
+              >
+                <Icon
+                  name="Sparkles"
+                  size={11}
+                  color={
+                    active
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted
+                  }
+                />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 12,
+                    fontWeight: active ? "600" : "400",
+                    color: active
+                      ? theme.colors.foreground
+                      : theme.colors.foregroundMuted,
+                    maxWidth: 175,
+                  }}
+                >
+                  {tab.title}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`关闭标签 ${tab.title}`}
+                onPress={() => onCloseTab(tab.id)}
+                hitSlop={4}
+                style={{
+                  width: 18,
+                  height: 18,
+                  borderRadius: 4,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Icon
+                  name="X"
+                  size={11}
+                  color={theme.colors.foregroundMuted}
+                />
+              </Pressable>
+            </View>
+          );
+        })}
+      </ScrollView>
+
+      {tabs.length >= 2 && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="关闭全部标签页"
+          onPress={onCloseAllTabs}
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderLeftWidth: 1,
+            borderLeftColor: theme.colors.border,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 11,
+              color: theme.colors.foregroundMuted,
+            }}
+          >
+            关闭全部
+          </Text>
+        </Pressable>
+      )}
+    </View>
+  );
+}
+
+export function WikiReader({
+  doc,
+  orderedEntries,
+  existingEntryIds,
+  isJobRunning = false,
+  compact,
+  theme,
+  onSelectEntry,
+  onGenerateSingleEntry,
+}: {
+  doc: WikiDocument;
+  orderedEntries: readonly WikiCatalogEntry[];
+  existingEntryIds?: ReadonlySet<string>;
+  isJobRunning?: boolean;
+  compact: boolean;
+  theme: PluginTheme;
+  onSelectEntry(entryId: string): void;
+  onGenerateSingleEntry?(entryId: string): void;
+}) {
+  const toast = useToast();
+  const scrollRef = useRef<NativeScrollView>(null);
+  const bodyTopOffset = useRef(0);
+  const headingOffsets = useRef<Record<string, number>>({});
+
+  const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
+  const [showToc, setShowToc] = useState(true);
+  const [showSources, setShowSources] = useState(false);
+  const [copiedDoc, setCopiedDoc] = useState(false);
+  const [activeHeadingId, setActiveHeadingId] = useState<string>("");
+
+  const { headings, chunks, hasExplicitToc } = useMemo(
+    () => parseMarkdownSections(doc.content),
+    [doc.content],
+  );
+
+  // Top-level headings for the Qoder-style inline "目录" block
+  const inlineTocHeadings = useMemo(() => {
+    const minLevel = headings.reduce(
+      (min, h) => Math.min(min, h.level),
+      Infinity,
+    );
+    if (!Number.isFinite(minLevel)) return [];
+    return headings.filter((h) => h.level === minLevel);
+  }, [headings]);
+
+  // Reset scroll & anchor offsets when switching document
+  useEffect(() => {
+    headingOffsets.current = {};
+    bodyTopOffset.current = 0;
+    setShowSources(false);
+    setCopiedDoc(false);
+    setActiveHeadingId(headings[0]?.id ?? "");
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, [doc.id, headings]);
+
+  const scrollToTop = useCallback(() => {
+    setActiveHeadingId(headings[0]?.id ?? "");
+    scrollRef.current?.scrollTo({ y: 0, animated: true });
+  }, [headings]);
+
+  const scrollToHeading = useCallback((headingId: string) => {
+    setActiveHeadingId(headingId);
+    const localY = headingOffsets.current[headingId];
+    if (typeof localY === "number") {
+      const targetY = Math.max(0, bodyTopOffset.current + localY - 14);
+      scrollRef.current?.scrollTo({ y: targetY, animated: true });
+    }
+  }, []);
+
+  const handleScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (headings.length === 0) return;
+      const scrollY = e.nativeEvent.contentOffset.y;
+      let current = headings[0]?.id ?? "";
+      for (const h of headings) {
+        const localY = headingOffsets.current[h.id];
+        if (typeof localY !== "number") continue;
+        const absY = bodyTopOffset.current + localY;
+        if (absY - 40 <= scrollY) {
+          current = h.id;
+        } else {
+          break;
+        }
+      }
+      if (current && current !== activeHeadingId) {
+        setActiveHeadingId(current);
+      }
+    },
+    [headings, activeHeadingId],
+  );
+
+  const handleCopyMarkdown = async () => {
+    try {
+      await copyText(`# ${doc.title}\n\n${doc.content}`);
+      setCopiedDoc(true);
+      toast.show("已复制 Markdown 到剪贴板", { variant: "success" });
+      setTimeout(() => setCopiedDoc(false), 1800);
+    } catch {
+      toast.error("复制失败");
+    }
+  };
+
+  const handleCopySourceRef = async (refText: string) => {
+    try {
+      await copyText(refText);
+      toast.show(`已复制 ${refText}`, { variant: "success" });
+    } catch {
+      toast.error("复制失败");
+    }
+  };
+
+  const { prevEntry, nextEntry } = useMemo(() => {
+    const idx = orderedEntries.findIndex((e) => e.id === doc.id);
+    if (idx < 0) return { prevEntry: null, nextEntry: null };
+    return {
+      prevEntry: idx > 0 ? orderedEntries[idx - 1] ?? null : null,
+      nextEntry:
+        idx < orderedEntries.length - 1
+          ? orderedEntries[idx + 1] ?? null
+          : null,
+    };
+  }, [orderedEntries, doc.id]);
+
+  const updatedText = formatZhDateTime(doc.origin?.at);
+  const showRightOutline =
+    !compact && showToc && viewMode === "preview" && headings.length > 0;
+
+  return (
+    <View style={{ flex: 1 }}>
+      {/* Qoder-Style Document Sub-Toolbar */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 8,
+          paddingHorizontal: compact ? 14 : 24,
+          paddingVertical: 8,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+        }}
+      >
+        {/* Left: Updated timestamp + Freshness + L4 Source Citations */}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 8,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 12,
+              color: theme.colors.foregroundMuted,
+            }}
+          >
+            {updatedText ? `最近更新: ${updatedText}` : doc.id}
+          </Text>
+
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: 5,
+              backgroundColor: theme.colors.surface2,
+            }}
+          >
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: freshnessColor(doc.freshness, theme),
+              }}
+            />
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: "600",
+                color: freshnessColor(doc.freshness, theme),
+              }}
+            >
+              {doc.freshness}
+            </Text>
+          </View>
+
+          {doc.sources.length > 0 && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="查看 L4 源码引用"
+              onPress={() => setShowSources((v) => !v)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: showSources
+                  ? theme.colors.accent
+                  : theme.colors.border,
+                backgroundColor: showSources
+                  ? theme.colors.surface2
+                  : theme.colors.surface1,
+              }}
+            >
+              <Icon
+                name="FileCode"
+                size={12}
+                color={
+                  showSources
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  color: showSources
+                    ? theme.colors.foreground
+                    : theme.colors.foregroundMuted,
+                }}
+              >
+                源码引用 ({doc.sources.length})
+              </Text>
+            </Pressable>
+          )}
+        </View>
+
+        {/* Right: Regenerate + Copy + [Preview | Source] Segmented Toggle + Right Outline Toggle */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {onGenerateSingleEntry && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`重新生成 ${doc.title}`}
+              disabled={isJobRunning}
+              onPress={() => onGenerateSingleEntry(doc.id)}
+              style={{
+                height: 28,
+                paddingHorizontal: 8,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                opacity: isJobRunning ? 0.5 : 1,
+              }}
+            >
+              <Icon
+                name="RotateCcw"
+                size={12}
+                color={theme.colors.foregroundMuted}
+              />
+              {!compact && (
+                <Text
+                  style={{
+                    fontSize: 11,
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  重新生成
+                </Text>
+              )}
+            </Pressable>
+          )}
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="复制 Markdown"
+            onPress={() => void handleCopyMarkdown()}
+            style={{
+              height: 28,
+              paddingHorizontal: 8,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+            }}
+          >
+            <Icon
+              name={copiedDoc ? "Check" : "Copy"}
+              size={12}
+              color={
+                copiedDoc
+                  ? theme.colors.statusSuccess
+                  : theme.colors.foregroundMuted
+              }
+            />
+            {!compact && (
+              <Text
+                style={{
+                  fontSize: 11,
+                  color: copiedDoc
+                    ? theme.colors.statusSuccess
+                    : theme.colors.foregroundMuted,
+                }}
+              >
+                {copiedDoc ? "已复制" : "复制"}
+              </Text>
+            )}
+          </Pressable>
+
+          {/* [Eye | Code] Preview / Markdown Source Segmented Switch */}
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              borderRadius: 7,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              padding: 2,
+              gap: 2,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="预览模式"
+              onPress={() => setViewMode("preview")}
+              style={{
+                width: 28,
+                height: 24,
+                borderRadius: 5,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor:
+                  viewMode === "preview"
+                    ? theme.colors.surface2
+                    : "transparent",
+              }}
+            >
+              <Icon
+                name="Eye"
+                size={13}
+                color={
+                  viewMode === "preview"
+                    ? theme.colors.foreground
+                    : theme.colors.foregroundMuted
+                }
+              />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Markdown 源码模式"
+              onPress={() => setViewMode("source")}
+              style={{
+                width: 28,
+                height: 24,
+                borderRadius: 5,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor:
+                  viewMode === "source" ? theme.colors.surface2 : "transparent",
+              }}
+            >
+              <Icon
+                name="Code"
+                size={13}
+                color={
+                  viewMode === "source"
+                    ? theme.colors.foreground
+                    : theme.colors.foregroundMuted
+                }
+              />
+            </Pressable>
+          </View>
+
+          {/* Right Page Outline ("页内目录") Toggle */}
+          {!compact && headings.length > 0 && viewMode === "preview" && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={showToc ? "隐藏页内目录" : "显示页内目录"}
+              onPress={() => setShowToc((v) => !v)}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: showToc
+                  ? theme.colors.accent
+                  : theme.colors.border,
+                backgroundColor: showToc
+                  ? theme.colors.surface2
+                  : theme.colors.surface1,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Icon
+                name="ListTree"
+                size={13}
+                color={
+                  showToc ? theme.colors.foreground : theme.colors.foregroundMuted
+                }
+              />
+            </Pressable>
+          )}
+        </View>
+      </View>
+
+      {/* Main Content + Right "页内目录" Split */}
+      <View style={{ flex: 1, flexDirection: "row" }}>
+        <ScrollView
+          ref={scrollRef}
+          style={{ flex: 1 }}
+          scrollEventThrottle={64}
+          onScroll={handleScroll}
+          contentContainerStyle={{
+            paddingHorizontal: compact ? 16 : 36,
+            paddingVertical: 22,
+            maxWidth: 880,
+            width: "100%",
+            alignSelf: "center",
+            gap: 16,
+          }}
+        >
+          {/* Document Title & Summary Header */}
+          <View
+            style={{
+              gap: 8,
+              paddingBottom: 14,
+              borderBottomWidth: 1,
+              borderBottomColor: theme.colors.border,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 24,
+                fontWeight: "700",
+                color: theme.colors.foreground,
+                lineHeight: 32,
+              }}
+            >
+              {doc.title}
+            </Text>
+
+            {doc.summary ? (
+              <Text
+                style={{
+                  fontSize: 13.5,
+                  lineHeight: 21,
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
+                {doc.summary}
+              </Text>
+            ) : null}
+
+            {doc.related.length > 0 && (
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  gap: 6,
+                  paddingTop: 4,
+                }}
+              >
+                {doc.related.map((relId) => {
+                  const exists =
+                    !existingEntryIds || existingEntryIds.has(relId);
+                  if (exists) {
+                    return (
+                      <Pressable
+                        key={relId}
+                        accessibilityRole="button"
+                        accessibilityLabel={`打开相关条目 ${relId}`}
+                        onPress={() => onSelectEntry(relId)}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                        }}
+                      >
+                        <Icon
+                          name="ArrowUpRight"
+                          size={11}
+                          color={theme.colors.accent}
+                        />
+                        <Text
+                          style={{
+                            fontSize: 11.5,
+                            color: theme.colors.accent,
+                          }}
+                        >
+                          {relId}
+                        </Text>
+                      </Pressable>
+                    );
+                  }
+                  return (
+                    <Pressable
+                      key={relId}
+                      accessibilityRole="button"
+                      accessibilityLabel={`生成缺失条目 ${relId}`}
+                      onPress={() => {
+                        if (isJobRunning) {
+                          toast.show(`「${relId}」尚未生成，请等待当前任务完成`, {
+                            variant: "info",
+                          });
+                          return;
+                        }
+                        if (onGenerateSingleEntry) {
+                          onGenerateSingleEntry(relId);
+                        } else {
+                          toast.show(`「${relId}」尚未生成`, { variant: "info" });
+                        }
+                      }}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderStyle: "dashed",
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface0,
+                        opacity: 0.78,
+                      }}
+                    >
+                      <Icon
+                        name="Sparkles"
+                        size={11}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          color: theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {relId}（待生成）
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+
+          {/* Collapsible L4 Source Citations Drawer (click any item to copy path:lines) */}
+          {showSources && doc.sources.length > 0 && (
+            <View
+              style={{
+                padding: 12,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                gap: 6,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "600",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  L4 源码引用与漂移状态（点击可复制路径）
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="收起源码引用"
+                  onPress={() => setShowSources(false)}
+                >
+                  <Icon
+                    name="X"
+                    size={12}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </Pressable>
+              </View>
+              {doc.sources.map((src, idx) => {
+                const label = `${src.path}${src.lines ? `:${src.lines}` : ""}`;
+                return (
+                  <Pressable
+                    key={`${src.ref}-${idx}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`复制 ${label}`}
+                    onPress={() => void handleCopySourceRef(label)}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      paddingVertical: 3,
+                      paddingHorizontal: 6,
+                      borderRadius: 5,
+                      backgroundColor: theme.colors.surface0,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        flex: 1,
+                        fontSize: 12,
+                        fontFamily: "monospace",
+                        color: theme.colors.foreground,
+                      }}
+                    >
+                      {label}
+                    </Text>
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: freshnessColor(src.state, theme),
+                      }}
+                    >
+                      {src.state}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+
+          {viewMode === "source" ? (
+            /* Raw Markdown Source View */
+            <View
+              style={{
+                padding: 16,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                gap: 10,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingBottom: 8,
+                  borderBottomWidth: 1,
+                  borderBottomColor: theme.colors.border,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontFamily: "monospace",
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  .rwiki/knowledge/{doc.id}.md
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 11,
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  {doc.content.split(/\r?\n/).length} 行
+                </Text>
+              </View>
+              <Text
+                selectable
+                style={{
+                  fontSize: 12.5,
+                  lineHeight: 20,
+                  fontFamily: "monospace",
+                  color: theme.colors.foreground,
+                }}
+              >
+                {doc.content}
+              </Text>
+            </View>
+          ) : (
+            <>
+              {/* Qoder-Style Clickable In-Body "目录" Block */}
+              {!hasExplicitToc && inlineTocHeadings.length >= 2 && (
+                <View
+                  style={{
+                    paddingVertical: 12,
+                    paddingHorizontal: 14,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    gap: 6,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 14,
+                      fontWeight: "600",
+                      color: theme.colors.foreground,
+                      marginBottom: 2,
+                    }}
+                  >
+                    目录
+                  </Text>
+                  {inlineTocHeadings.map((h, idx) => (
+                    <Pressable
+                      key={`inline-toc-${h.id}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`跳转到章节 ${h.text}`}
+                      onPress={() => scrollToHeading(h.id)}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        paddingVertical: 2,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 13,
+                          color: theme.colors.accent,
+                          lineHeight: 20,
+                        }}
+                      >
+                        {/^\d+[\.\s]/.test(h.text)
+                          ? h.text
+                          : `${idx + 1}. ${h.text}`}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+
+              {/* Heading-Anchored Markdown Body */}
+              <View
+                onLayout={(e) => {
+                  bodyTopOffset.current = e.nativeEvent.layout.y;
+                }}
+                style={{ gap: 10 }}
+              >
+                {chunks.map((chunk) => (
+                  <View
+                    key={chunk.key}
+                    onLayout={(e) => {
+                      if (chunk.headingId) {
+                        headingOffsets.current[chunk.headingId] =
+                          e.nativeEvent.layout.y;
+                      }
+                    }}
+                  >
+                    <Markdown>{chunk.markdown}</Markdown>
+                  </View>
+                ))}
+              </View>
+            </>
+          )}
+
+          {/* Prev / Next Sequential Reading Navigation */}
+          {(prevEntry || nextEntry) && (
+            <View
+              style={{
+                flexDirection: compact ? "column" : "row",
+                gap: 10,
+                marginTop: 18,
+                paddingTop: 16,
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
+              }}
+            >
+              {prevEntry ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`上一篇：${prevEntry.title}`}
+                  onPress={() => onSelectEntry(prevEntry.id)}
+                  style={{
+                    flex: 1,
+                    padding: 12,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    gap: 4,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                    }}
+                  >
+                    <Icon
+                      name="ChevronLeft"
+                      size={12}
+                      color={theme.colors.foregroundMuted}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        color: theme.colors.foregroundMuted,
+                      }}
+                    >
+                      上一篇
+                    </Text>
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 13,
+                      fontWeight: "600",
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    {prevEntry.title}
+                  </Text>
+                </Pressable>
+              ) : (
+                !compact && <View style={{ flex: 1 }} />
+              )}
+
+              {nextEntry ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`下一篇：${nextEntry.title}`}
+                  onPress={() => onSelectEntry(nextEntry.id)}
+                  style={{
+                    flex: 1,
+                    padding: 12,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    alignItems: "flex-end",
+                    gap: 4,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        color: theme.colors.foregroundMuted,
+                      }}
+                    >
+                      下一篇
+                    </Text>
+                    <Icon
+                      name="ChevronRight"
+                      size={12}
+                      color={theme.colors.foregroundMuted}
+                    />
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 13,
+                      fontWeight: "600",
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    {nextEntry.title}
+                  </Text>
+                </Pressable>
+              ) : (
+                !compact && <View style={{ flex: 1 }} />
+              )}
+            </View>
+          )}
+        </ScrollView>
+
+        {/* Right Collapsible "页内目录" Outline Sidebar (Qoder style) */}
+        {showRightOutline && (
+          <View
+            style={{
+              width: 224,
+              borderLeftWidth: 1,
+              borderLeftColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <ScrollView
+              style={{ flex: 1 }}
+              contentContainerStyle={{
+                paddingHorizontal: 14,
+                paddingVertical: 16,
+                gap: 4,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                  marginBottom: 6,
+                }}
+              >
+                页内目录
+              </Text>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="回到文档顶部"
+                onPress={scrollToTop}
+                style={{
+                  paddingVertical: 4,
+                  paddingLeft: 8,
+                  borderLeftWidth: 2,
+                  borderLeftColor: "transparent",
+                }}
+              >
+                <Text
+                  numberOfLines={2}
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "500",
+                    color: theme.colors.foreground,
+                    lineHeight: 17,
+                  }}
+                >
+                  {doc.title}
+                </Text>
+              </Pressable>
+
+              {headings.map((h) => {
+                const isActive = h.id === activeHeadingId;
+                const indent = Math.max(0, h.level - 2) * 11;
+                return (
+                  <Pressable
+                    key={`outline-${h.id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`跳转到 ${h.text}`}
+                    onPress={() => scrollToHeading(h.id)}
+                    style={{
+                      paddingVertical: 4,
+                      paddingLeft: 8 + indent,
+                      paddingRight: 4,
+                      borderLeftWidth: 2,
+                      borderLeftColor: isActive
+                        ? theme.colors.accent
+                        : theme.colors.border,
+                      backgroundColor: isActive
+                        ? theme.colors.surface1
+                        : "transparent",
+                      borderTopRightRadius: 5,
+                      borderBottomRightRadius: 5,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={2}
+                      style={{
+                        fontSize: h.level <= 2 ? 12 : 11.5,
+                        fontWeight: isActive ? "600" : "400",
+                        color: isActive
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
+                        lineHeight: 17,
+                      }}
+                    >
+                      {h.text}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        )}
+      </View>
+    </View>
+  );
+}
