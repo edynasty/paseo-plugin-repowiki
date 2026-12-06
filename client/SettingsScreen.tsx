@@ -38,6 +38,7 @@ import {
   wikiInstallRwikiRpc,
   wikiPaseoProvidersRpc,
 } from "../shared/rpc";
+import { InstallRwikiConfirmModal } from "./InstallRwikiConfirmModal";
 import { repowikiMessages } from "./i18n";
 
 const CONTEXT_TOKEN_PRESET_VALUES = new Set([
@@ -89,6 +90,7 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
   );
   const [hydratedRevision, setHydratedRevision] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [releaseConfirmOpen, setReleaseConfirmOpen] = useState(false);
   const [goConfirmOpen, setGoConfirmOpen] = useState(false);
   const [contextInputRev, setContextInputRev] = useState(0);
 
@@ -456,7 +458,7 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
                   : t("settings.installOneClickAction")
             }
             disabled={installMutation.isPending}
-            onPress={() => installMutation.mutate("release")}
+            onPress={() => setReleaseConfirmOpen(true)}
           />
 
           <SettingsAction
@@ -996,6 +998,14 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
           </View>
         </Modal.Content>
       </Modal>
+      <InstallRwikiConfirmModal
+        open={releaseConfirmOpen}
+        onOpenChange={setReleaseConfirmOpen}
+        theme={theme}
+        pending={installMutation.isPending}
+        isUpdate={Boolean(envInfo?.rwikiAvailable)}
+        onConfirm={() => installMutation.mutate("release")}
+      />
     </View>
   );
 }

@@ -35,11 +35,43 @@ import { syncSettingsToRwikiConfig, WikiJobManager } from "./server/rwiki";
 async function hasKnowledgeDir(cwd: string | undefined): Promise<boolean> {
   if (!cwd) return false;
   try {
-    await fs.access(path.join(cwd, ".rwiki", "knowledge"));
-    return true;
+    const rwikiStat = await fs.lstat(path.join(cwd, ".rwiki"));
+    if (rwikiStat.isSymbolicLink() || !rwikiStat.isDirectory()) return false;
+    const knowledgeStat = await fs.lstat(path.join(cwd, ".rwiki", "knowledge"));
+    return !knowledgeStat.isSymbolicLink() && knowledgeStat.isDirectory();
   } catch {
     return false;
   }
+}
+
+function getExecutorSettingsFingerprint(values: Record<string, unknown>): string {
+  return JSON.stringify({
+    rwikiPath: values.rwikiPath,
+    executorMode: values.executorMode,
+    profileName: values.profileName,
+    syncToRwikiConfig: values.syncToRwikiConfig,
+    paseoProvider: values.paseoProvider,
+    paseoModel: values.paseoModel,
+    paseoReasoningEffort: values.paseoReasoningEffort,
+    providerPreset: values.providerPreset,
+    protocol: values.protocol,
+    baseUrl: values.baseUrl,
+    model: values.model,
+    apiKeyEnv: values.apiKeyEnv,
+    reasoningEffort: values.reasoningEffort,
+    agentPreset: values.agentPreset,
+    agentModel: values.agentModel,
+    agentProfile: values.agentProfile,
+    agentReasoningEffort: values.agentReasoningEffort,
+    concurrency: values.concurrency,
+    contextTokens: values.contextTokens,
+    maxReadLines: values.maxReadLines,
+    maxToolBytes: values.maxToolBytes,
+    maxOutputTokens: values.maxOutputTokens,
+    maxRequests: values.maxRequests,
+    maxTokens: values.maxTokens,
+    timeoutSeconds: values.timeoutSeconds,
+  });
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -47,8 +79,18 @@ export default function contribute(server: PluginServerContext) {
   const jobManager = new WikiJobManager();
   const handlers = createHandlers(settings, jobManager);
 
+  // Do not silently overwrite ~/.config/rwiki/config.yaml on initial plugin startup;
+  // only sync when the user changes executor-related settings after initial hydration.
+  let lastSyncedExecutorFingerprint: string | null = null;
   const unsubscribeSettings = settings.subscribe(async (next) => {
     if (next.status !== "ready") return;
+    const fingerprint = getExecutorSettingsFingerprint(next.values);
+    if (lastSyncedExecutorFingerprint === null) {
+      lastSyncedExecutorFingerprint = fingerprint;
+      return;
+    }
+    if (fingerprint === lastSyncedExecutorFingerprint) return;
+    lastSyncedExecutorFingerprint = fingerprint;
     if (!next.values.syncToRwikiConfig) return;
     if (next.values.executorMode === "rwiki-config") return;
     try {

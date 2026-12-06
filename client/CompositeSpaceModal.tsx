@@ -16,6 +16,7 @@ import {
   wikiProjectSpacesRemoveCompositeRpc,
   wikiProjectSpacesUpsertCompositeRpc,
 } from "../shared/rpc";
+import { useUiLocale } from "./i18n";
 
 export interface DraftCompositeMember {
   id?: string;
@@ -65,6 +66,7 @@ export function CompositeSpaceModal({
   onSaved,
   onRemoved,
 }: CompositeSpaceModalProps) {
+  const { isZh, tr } = useUiLocale();
   const toast = useToast();
   const queryClient = useQueryClient();
   const upsertComposite = useRpc(wikiProjectSpacesUpsertCompositeRpc);
@@ -92,7 +94,7 @@ export function CompositeSpaceModal({
         })),
       );
     } else if (initialMembers && initialMembers.length > 0) {
-      setName(`${projectName} 汇总 Wiki`);
+      setName(isZh ? `${projectName} 汇总 Wiki` : `${projectName} Composite Wiki`);
       setForceMirror(false);
       setMembers(
         initialMembers.map((m) => ({
@@ -104,7 +106,7 @@ export function CompositeSpaceModal({
         })),
       );
     } else {
-      setName(`${projectName} 汇总 Wiki`);
+      setName(isZh ? `${projectName} 汇总 Wiki` : `${projectName} Composite Wiki`);
       setForceMirror(false);
       setMembers(
         availableFolders.map((f) => ({
@@ -148,26 +150,33 @@ export function CompositeSpaceModal({
     },
     onSuccess: (res) => {
       if (!res.ok || !res.composite) {
-        toast.error(res.error || "保存组合 Wiki 失败");
+        toast.error(res.error || tr("保存组合 Wiki 失败", "Failed to save composite Wiki"));
         return;
       }
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "registry"] });
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "lobby-summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "overview"] });
+      const modeLabel =
+        res.composite.mode === "shared-parent"
+          ? tr("同父目录零拷贝", "shared-parent zero-copy")
+          : tr("跨路径增量镜像", "composite mirror");
       toast.show(
-        `已保存组合「${res.composite.name}」（${
-          res.composite.mode === "shared-parent"
-            ? "同父目录零拷贝"
-            : "跨路径增量镜像"
-        }）`,
+        tr(
+          `已保存组合「${res.composite.name}」（${modeLabel}）`,
+          `Saved composite "${res.composite.name}" (${modeLabel})`,
+        ),
         { variant: "success" },
       );
       onSaved?.(res.composite);
       onOpenChange(false);
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "保存组合失败");
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : tr("保存组合失败", "Failed to save composite"),
+      );
     },
   });
 
@@ -184,12 +193,12 @@ export function CompositeSpaceModal({
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "registry"] });
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "lobby-summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "summaries"] });
-      toast.show("已移除组合 Wiki", { variant: "success" });
+      toast.show(tr("已移除组合 Wiki", "Composite Wiki removed"), { variant: "success" });
       onRemoved?.();
       onOpenChange(false);
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "移除失败");
+      toast.error(err instanceof Error ? err.message : tr("移除失败", "Remove failed"));
     },
   });
 
@@ -220,7 +229,11 @@ export function CompositeSpaceModal({
 
   return (
     <Modal
-      title={editingComposite ? `编辑组合 Wiki · ${editingComposite.name}` : "新建组合大 Wiki"}
+      title={
+        editingComposite
+          ? tr(`编辑组合 Wiki · ${editingComposite.name}`, `Edit Composite Wiki · ${editingComposite.name}`)
+          : tr("新建组合大 Wiki", "New Composite Wiki")
+      }
       open={open}
       onOpenChange={onOpenChange}
     >
@@ -234,7 +247,10 @@ export function CompositeSpaceModal({
                 color: theme.colors.foregroundMuted,
               }}
             >
-              像配置 module 一样自由组合多个目录或 .git 仓库生成一份汇总大 Wiki。所有成员在同一父目录下时自动使用零拷贝模式；跨任意路径或需独立隔离时自动使用增量镜像模式。
+              {tr(
+                "像配置 module 一样自由组合多个目录或 .git 仓库生成一份汇总大 Wiki。所有成员在同一父目录下时自动使用零拷贝模式；跨任意路径或需独立隔离时自动使用增量镜像模式。",
+                "Combine multiple folders or Git repositories into one unified Wiki. Uses zero-copy shared-parent mode when all members share a parent folder, or incremental composite-mirror mode across paths.",
+              )}
             </Text>
 
             {/* Name */}
@@ -246,12 +262,12 @@ export function CompositeSpaceModal({
                   color: theme.colors.foreground,
                 }}
               >
-                组合名称
+                {tr("组合名称", "Composite Name")}
               </Text>
               <TextInput
                 value={name}
                 onChangeText={setName}
-                placeholder="例如：LumenCortex 汇总 Wiki"
+                placeholder={tr("例如：MyProject 汇总 Wiki", "e.g., MyProject Composite Wiki")}
               />
             </View>
 
@@ -290,7 +306,10 @@ export function CompositeSpaceModal({
                     color: theme.colors.foreground,
                   }}
                 >
-                  强制使用独立镜像空间（不修改父目录的 .rwiki/config.yaml）
+                  {tr(
+                    "强制使用独立镜像空间（不修改父目录的 .rwiki/config.yaml）",
+                    "Force isolated mirror space (do not modify parent .rwiki/config.yaml)",
+                  )}
                 </Text>
                 <Text
                   style={{
@@ -298,7 +317,10 @@ export function CompositeSpaceModal({
                     color: theme.colors.foregroundMuted,
                   }}
                 >
-                  适合在同一父目录下创建多套不同子集组合，或完全不想动原目录文件时开启。
+                  {tr(
+                    "适合在同一父目录下创建多套不同子集组合，或完全不想动原目录文件时开启。",
+                    "Useful for multiple overlapping subsets under the same parent or keeping source folders untouched.",
+                  )}
                 </Text>
               </View>
             </Pressable>
@@ -312,7 +334,10 @@ export function CompositeSpaceModal({
                   color: theme.colors.foreground,
                 }}
               >
-                包含的模块 / 仓库成员（已启用 {members.filter((m) => m.enabled).length}/{members.length}）
+                {tr(
+                  `包含的模块 / 仓库成员（已启用 ${members.filter((m) => m.enabled).length}/${members.length}）`,
+                  `Members (${members.filter((m) => m.enabled).length}/${members.length} enabled)`,
+                )}
               </Text>
 
               {members.length === 0 ? (
@@ -331,7 +356,10 @@ export function CompositeSpaceModal({
                       color: theme.colors.foregroundMuted,
                     }}
                   >
-                    暂无成员，请从下方快速添加本项目子空间，或手动输入目录路径。
+                    {tr(
+                      "暂无成员，请从下方快速添加本项目子空间，或手动输入目录路径。",
+                      "No members yet. Quick-add sub-spaces below or enter directory paths manually.",
+                    )}
                   </Text>
                 </View>
               ) : (
@@ -391,7 +419,7 @@ export function CompositeSpaceModal({
                                 ),
                               )
                             }
-                            placeholder="模块别名 (如 core)"
+                            placeholder={tr("模块别名 (如 core)", "Module alias (e.g. core)")}
                             style={{ fontSize: 12.5 }}
                           />
                         </View>
@@ -416,7 +444,7 @@ export function CompositeSpaceModal({
 
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel="移除成员"
+                          accessibilityLabel={tr("移除成员", "Remove member")}
                           onPress={() =>
                             setMembers((prev) => prev.filter((_, i) => i !== idx))
                           }
@@ -438,7 +466,7 @@ export function CompositeSpaceModal({
                           fontFamily: "monospace",
                         }}
                       >
-                        源码：{m.sourcePath}
+                        {tr(`源码：${m.sourcePath}`, `Source: ${m.sourcePath}`)}
                       </Text>
 
                       <View
@@ -454,7 +482,7 @@ export function CompositeSpaceModal({
                             color: theme.colors.foregroundMuted,
                           }}
                         >
-                          模块导出目录（可选）
+                          {tr("模块导出目录（可选）", "Module export dir (optional)")}
                         </Text>
                         <View style={{ flex: 1 }}>
                           <TextInput
@@ -466,7 +494,7 @@ export function CompositeSpaceModal({
                                 ),
                               )
                             }
-                            placeholder="如 docs/wiki 或绝对路径"
+                            placeholder={tr("如 docs/wiki 或绝对路径", "e.g. docs/wiki or absolute path")}
                             style={{ fontSize: 11.5, fontFamily: "monospace" }}
                           />
                         </View>
@@ -486,7 +514,7 @@ export function CompositeSpaceModal({
                     color: theme.colors.foregroundMuted,
                   }}
                 >
-                  从本项目已扫描子空间快速加入：
+                  {tr("从本项目已扫描子空间快速加入：", "Quick-add from project sub-spaces:")}
                 </Text>
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                   {unaddedProjectFolders.map((f) => (
@@ -537,7 +565,7 @@ export function CompositeSpaceModal({
                   color: theme.colors.foregroundMuted,
                 }}
               >
-                手动添加其他目录（支持跨任意磁盘路径，每行一个）：
+                {tr("手动添加其他目录（支持跨任意磁盘路径，每行一个）：", "Add other paths manually (one per line):")}
               </Text>
               <TextInput
                 multiline
@@ -565,7 +593,7 @@ export function CompositeSpaceModal({
               >
                 <Icon name="Plus" size={12} color={theme.colors.foreground} />
                 <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
-                  添加到成员列表
+                  {tr("添加到成员列表", "Add to members")}
                 </Text>
               </Pressable>
             </View>
@@ -611,7 +639,7 @@ export function CompositeSpaceModal({
                         color: theme.colors.statusDanger,
                       }}
                     >
-                      移除组合
+                      {tr("移除组合", "Remove Composite")}
                     </Text>
                   </Pressable>
                   {editingComposite.mode === "composite-mirror" && (
@@ -631,7 +659,7 @@ export function CompositeSpaceModal({
                           color: theme.colors.foregroundMuted,
                         }}
                       >
-                        清理镜像缓存
+                        {tr("清理镜像缓存", "Clean mirror cache")}
                       </Text>
                     </Pressable>
                   )}
@@ -655,7 +683,7 @@ export function CompositeSpaceModal({
                   <Text
                     style={{ fontSize: 12.5, color: theme.colors.foreground }}
                   >
-                    取消
+                    {tr("取消", "Cancel")}
                   </Text>
                 </Pressable>
                 <Pressable
@@ -677,7 +705,9 @@ export function CompositeSpaceModal({
                       color: theme.colors.accentForeground,
                     }}
                   >
-                    {saveMutation.isPending ? "保存中..." : "保存组合 Wiki"}
+                    {saveMutation.isPending
+                      ? tr("保存中...", "Saving...")
+                      : tr("保存组合 Wiki", "Save Composite Wiki")}
                   </Text>
                 </Pressable>
               </View>

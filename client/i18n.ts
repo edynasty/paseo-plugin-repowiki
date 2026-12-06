@@ -1,4 +1,4 @@
-import { defineTranslations } from "@getpaseo/plugin/client";
+import { defineTranslations, useTranslation } from "@getpaseo/plugin/client";
 
 const zhMessages = {
   plugin: {
@@ -416,3 +416,18 @@ export const repowikiMessages = defineTranslations({
     "zh-CN": zhMessages,
   },
 });
+
+export function isZhLocale(locale: string | undefined): boolean {
+  return (locale ?? "").trim().toLowerCase().startsWith("zh");
+}
+
+/**
+ * React hook subscribed to Paseo's live UI locale (Settings → Language).
+ * Provides `isZh`, `locale`, `t`, and a concise bilingual `tr(zh, en)` helper.
+ */
+export function useUiLocale() {
+  const { locale, t } = useTranslation(repowikiMessages);
+  const isZh = isZhLocale(locale);
+  const tr = (zh: string, en: string): string => (isZh ? zh : en);
+  return { locale, isZh, t, tr };
+}

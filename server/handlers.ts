@@ -45,6 +45,7 @@ import {
   upsertCompositeSpace,
 } from "./composite-workspace";
 import {
+  assertSafeTargetDirRoot,
   resolveExportTargetDir,
   runWikiExport,
   validateExportTargetDir,
@@ -63,11 +64,13 @@ import {
   getRwikiConfigPath,
   installRwikiBinary,
   parseJsonSafe,
+  redactSecrets,
   resolveRwikiBinary,
   syncSettingsToRwikiConfig,
   type WikiJobManager,
 } from "./rwiki";
 import {
+  findCompositeByRootPath,
   getSpaceExportConfig,
   readWorkspaceRegistry,
   removeCustomProject,
@@ -106,6 +109,38 @@ async function pathExists(p: string): Promise<boolean> {
   }
 }
 
+export function validateEntryId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Entry ID cannot be empty");
+  }
+  if (
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("/") ||
+    trimmed.includes("\0") ||
+    trimmed.includes("\\")
+  ) {
+    throw new Error(`Invalid entry ID: ${raw}`);
+  }
+  const parts = trimmed.split("/");
+  for (const part of parts) {
+    if (!part || part === "." || part === "..") {
+      throw new Error(`Invalid entry ID segment: ${raw}`);
+    }
+  }
+  return trimmed;
+}
+
+export function validateLanguageParam(raw?: string): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8})*$/.test(trimmed)) {
+    throw new Error(`Invalid language tag: ${raw}`);
+  }
+  return trimmed;
+}
+
 async function getLatestWikiUpdatedAt(rootPath: string): Promise<string | null> {
   const candidates = [
     path.join(rootPath, ".rwiki", "knowledge"),
@@ -118,12 +153,15 @@ async function getLatestWikiUpdatedAt(rootPath: string): Promise<string | null> 
     try {
       const entries = await fs.readdir(dir, { withFileTypes: true });
       for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
           await scanDir(full, depth + 1);
         } else if (entry.isFile() && entry.name.endsWith(".md")) {
-          const st = await fs.stat(full);
-          if (st.mtimeMs > latestMs) latestMs = st.mtimeMs;
+          const st = await fs.lstat(full);
+          if (!st.isSymbolicLink() && st.isFile() && st.mtimeMs > latestMs) {
+            latestMs = st.mtimeMs;
+          }
         }
       }
     } catch {
@@ -132,16 +170,15 @@ async function getLatestWikiUpdatedAt(rootPath: string): Promise<string | null> 
   };
 
   for (const dir of candidates) {
-    if (await pathExists(dir)) {
-      try {
-        const st = await fs.stat(dir);
-        if (st.mtimeMs > latestMs) latestMs = st.mtimeMs;
-      } catch {
-        // ignore
-      }
+    try {
+      const st = await fs.lstat(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (st.mtimeMs > latestMs) latestMs = st.mtimeMs;
       if (dir.endsWith("knowledge")) {
         await scanDir(dir, 0);
       }
+    } catch {
+      // ignore missing/unreadable directories
     }
   }
 
@@ -626,16 +663,18 @@ export function createHandlers(
         throw new Error(`rwiki binary not found (${bin.path})`);
       }
 
-      const target = await resolveWikiTarget(input.rootPath, input.language);
+      const safeEntryId = validateEntryId(input.entryId);
+      const safeLanguage = validateLanguageParam(input.language);
+      const target = await resolveWikiTarget(input.rootPath, safeLanguage);
       if (!target.initialized) {
         throw new Error(`当前语言 (${target.effectiveLanguage}) 尚未生成 Wiki`);
       }
 
       const [readRes, sourcesRes] = await Promise.all([
-        execRwiki(bin.path, ["-C", target.effectiveRoot, "--json", "read", input.entryId], {
+        execRwiki(bin.path, ["-C", target.effectiveRoot, "--json", "read", "--", safeEntryId], {
           timeoutMs: 12_000,
         }),
-        execRwiki(bin.path, ["-C", target.effectiveRoot, "--json", "sources", input.entryId], {
+        execRwiki(bin.path, ["-C", target.effectiveRoot, "--json", "sources", "--", safeEntryId], {
           timeoutMs: 12_000,
           allowNonZero: true,
         }),
@@ -717,14 +756,15 @@ export function createHandlers(
         return { query: "", hits: [] };
       }
 
-      const target = await resolveWikiTarget(input.rootPath, input.language);
+      const safeLanguage = validateLanguageParam(input.language);
+      const target = await resolveWikiTarget(input.rootPath, safeLanguage);
       if (!target.initialized) {
         return { query: trimmed, hits: [] };
       }
 
       const res = await execRwiki(
         bin.path,
-        ["-C", target.effectiveRoot, "--json", "search", trimmed],
+        ["-C", target.effectiveRoot, "--json", "search", "--", trimmed],
         { timeoutMs: 12_000, allowNonZero: true },
       );
 
@@ -808,13 +848,15 @@ export function createHandlers(
     async runAction(
       input: RpcInput<typeof wikiRunActionRpc>,
     ): Promise<RpcOutput<typeof wikiRunActionRpc>> {
+      const safeLanguage = validateLanguageParam(input.language);
+      const safeOnly = input.only?.trim() ? validateEntryId(input.only) : undefined;
       const settings = await readCurrentSettings(settingsHandle);
       // Sync composite space config or incremental mirror before init/generate/update
       const comp = await prepareCompositeForRun(input.rootPath, {
         createConfigIfMissing: false,
-        defaultLanguage: input.language || settings.defaultLanguage,
+        defaultLanguage: safeLanguage || settings.defaultLanguage,
       });
-      const target = await resolveWikiTarget(input.rootPath, input.language);
+      const target = await resolveWikiTarget(input.rootPath, safeLanguage);
       const jobKey = makeJobKey(input.rootPath, target.effectiveLanguage);
 
       if (target.isSecondary) {
@@ -827,6 +869,7 @@ export function createHandlers(
 
       const snap = await jobManager.startAction(settings, {
         ...input,
+        only: safeOnly,
         language: target.effectiveLanguage,
         effectiveRoot: target.effectiveRoot,
         jobKey,
@@ -992,7 +1035,12 @@ export function createHandlers(
           { timeoutMs: 6_000, allowNonZero: true },
         );
         if (res.exitCode === 0 && res.stdout.trim()) {
-          latestRunLogs = res.stdout.trim().split(/\r?\n/).slice(-50);
+          const secrets = settings.apiKey.trim() ? [settings.apiKey.trim()] : [];
+          latestRunLogs = res.stdout
+            .trim()
+            .split(/\r?\n/)
+            .slice(-50)
+            .map((line) => (secrets.length > 0 ? redactSecrets(line, secrets) : line));
         }
       }
 
@@ -1384,11 +1432,22 @@ export function createHandlers(
     async exportConfigSave(
       input: RpcInput<typeof wikiExportConfigSaveRpc>,
     ): Promise<RpcOutput<typeof wikiExportConfigSaveRpc>> {
+      const comp = await findCompositeByRootPath(input.rootPath);
+      const protectedRoots = [
+        input.rootPath,
+        ...(comp?.composite.members.map((m) => m.sourcePath) ?? []),
+      ];
+
       const resolvedDefault = resolveExportTargetDir(
         input.rootPath,
         input.config.defaultDir,
       );
-      const err = await validateExportTargetDir(resolvedDefault, [input.rootPath]);
+      const err =
+        (await validateExportTargetDir(resolvedDefault, protectedRoots)) ??
+        (await assertSafeTargetDirRoot(resolvedDefault, {
+          baseRoot: input.rootPath,
+          rawTargetDir: input.config.defaultDir,
+        }));
       if (err) {
         return {
           ok: false,
@@ -1398,13 +1457,18 @@ export function createHandlers(
       }
       for (const rule of input.config.moduleExports ?? []) {
         if (!rule.targetDir.trim()) continue;
-        const resolvedRuleDir = resolveExportTargetDir(
-          input.rootPath,
-          rule.targetDir,
+        const cleanPrefix = rule.entryPrefix.trim().replace(/^\/+|\/+$/g, "");
+        const matchingMember = comp?.composite.members.find(
+          (m) => m.moduleName === cleanPrefix,
         );
-        const ruleErr = await validateExportTargetDir(resolvedRuleDir, [
-          input.rootPath,
-        ]);
+        const baseForRule = matchingMember?.sourcePath || input.rootPath;
+        const resolvedRuleDir = resolveExportTargetDir(baseForRule, rule.targetDir);
+        const ruleErr =
+          (await validateExportTargetDir(resolvedRuleDir, protectedRoots)) ??
+          (await assertSafeTargetDirRoot(resolvedRuleDir, {
+            baseRoot: baseForRule,
+            rawTargetDir: rule.targetDir,
+          }));
         if (ruleErr) {
           return {
             ok: false,

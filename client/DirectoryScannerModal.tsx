@@ -17,6 +17,7 @@ import {
   wikiProjectSpacesUpsertFoldersRpc,
   wikiScanDirectoriesRpc,
 } from "../shared/rpc";
+import { useUiLocale } from "./i18n";
 
 export interface DirectoryScannerModalProps {
   open: boolean;
@@ -48,6 +49,7 @@ export function DirectoryScannerModal({
   onFoldersAdded,
   onCreateCompositeFromItems,
 }: DirectoryScannerModalProps) {
+  const { tr } = useUiLocale();
   const toast = useToast();
   const queryClient = useQueryClient();
   const scanDirectories = useRpc(wikiScanDirectoriesRpc);
@@ -80,7 +82,7 @@ export function DirectoryScannerModal({
     mutationFn: async () => {
       const paths = parseInputPaths(pathsInput);
       if (paths.length === 0) {
-        throw new Error("请至少输入一个目录路径");
+        throw new Error(tr("请至少输入一个目录路径", "Please enter at least one directory path"));
       }
       return scanDirectories({
         paths,
@@ -98,13 +100,14 @@ export function DirectoryScannerModal({
       );
       setSelectedPaths(defaultSelected);
       if (res.items.length === 0 && res.errors.length === 0) {
-        toast.show("未在指定目录下扫描到子 Git 仓库或子目录", {
-          variant: "info",
-        });
+        toast.show(
+          tr("未在指定目录下扫描到子 Git 仓库或子目录", "No nested Git repos or subdirectories found"),
+          { variant: "info" },
+        );
       }
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "扫描失败");
+      toast.error(err instanceof Error ? err.message : tr("扫描失败", "Scan failed"));
     },
   });
 
@@ -120,17 +123,21 @@ export function DirectoryScannerModal({
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "lobby-summaries"] });
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "summaries"] });
       if (res.errors.length > 0) {
-        toast.error(res.errors.join("；"));
+        toast.error(res.errors.join(tr("；", "; ")));
       } else {
-        toast.show(`已添加 ${vars.length} 个子空间到 ${projectName}`, {
-          variant: "success",
-        });
+        toast.show(
+          tr(
+            `已添加 ${vars.length} 个子空间到 ${projectName}`,
+            `Added ${vars.length} sub-space(s) to ${projectName}`,
+          ),
+          { variant: "success" },
+        );
       }
       onFoldersAdded?.(vars[0]?.path);
       onOpenChange(false);
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "添加目录失败");
+      toast.error(err instanceof Error ? err.message : tr("添加目录失败", "Failed to add folders"));
     },
   });
 
@@ -153,9 +160,13 @@ export function DirectoryScannerModal({
       (p) => p !== projectRootPath,
     );
     if (rawPaths.length === 0) {
-      toast.show("请输入除当前项目根目录以外的其他目录路径（每行一个）", {
-        variant: "info",
-      });
+      toast.show(
+        tr(
+          "请输入除当前项目根目录以外的其他目录路径（每行一个）",
+          "Enter directory paths other than the project root (one per line)",
+        ),
+        { variant: "info" },
+      );
       return;
     }
     addFoldersMutation.mutate(rawPaths.map((p) => ({ path: p })));
@@ -163,7 +174,10 @@ export function DirectoryScannerModal({
 
   const handleAddSelectedAsSpaces = () => {
     if (selectedItems.length === 0) {
-      toast.show("请先勾选至少一个目录或 Git 仓库", { variant: "info" });
+      toast.show(
+        tr("请先勾选至少一个目录或 Git 仓库", "Select at least one folder or Git repo first"),
+        { variant: "info" },
+      );
       return;
     }
     addFoldersMutation.mutate(
@@ -176,9 +190,10 @@ export function DirectoryScannerModal({
 
   const handleCombineSelected = () => {
     if (selectedItems.length === 0) {
-      toast.show("请先勾选至少一个要组合的目录或 Git 仓库", {
-        variant: "info",
-      });
+      toast.show(
+        tr("请先勾选至少一个要组合的目录或 Git 仓库", "Select at least one folder or Git repo to combine"),
+        { variant: "info" },
+      );
       return;
     }
     onOpenChange(false);
@@ -193,7 +208,7 @@ export function DirectoryScannerModal({
 
   return (
     <Modal
-      title={`扫描 Git 与管理目录 · ${projectName}`}
+      title={tr(`扫描 Git 与管理目录 · ${projectName}`, `Scan Git & Folders · ${projectName}`)}
       open={open}
       onOpenChange={onOpenChange}
     >
@@ -207,7 +222,10 @@ export function DirectoryScannerModal({
                 color: theme.colors.foregroundMuted,
               }}
             >
-              输入一个或多个目录路径（每行一个）。可以一键扫描其中的嵌套 .git 仓库和普通子目录，将它们作为独立 Wiki 子空间加入本项目，或灵活组合成汇总大 Wiki。
+              {tr(
+                "输入一个或多个目录路径（每行一个）。可以一键扫描其中的嵌套 .git 仓库和普通子目录，将它们作为独立 Wiki 子空间加入本项目，或灵活组合成汇总大 Wiki。",
+                "Enter one or more directory paths (one per line) to discover nested Git repositories and subdirectories, add them as standalone sub-spaces, or combine them into a composite Wiki.",
+              )}
             </Text>
 
             {/* Multi-line path input */}
@@ -219,14 +237,14 @@ export function DirectoryScannerModal({
                   color: theme.colors.foreground,
                 }}
               >
-                目标目录路径（每行一个）
+                {tr("目标目录路径（每行一个）", "Directory paths (one per line)")}
               </Text>
               <TextInput
                 multiline
                 numberOfLines={3}
                 value={pathsInput}
                 onChangeText={setPathsInput}
-                placeholder="/path/to/LumenCortex&#10;/path/to/another-repo"
+                placeholder="/path/to/workspace&#10;/path/to/another-repo"
                 style={{
                   minHeight: 72,
                   fontSize: 12.5,
@@ -249,7 +267,7 @@ export function DirectoryScannerModal({
                 <Text
                   style={{ fontSize: 12, color: theme.colors.foregroundMuted }}
                 >
-                  扫描深度
+                  {tr("扫描深度", "Max depth")}
                 </Text>
                 {[1, 2, 3, 4].map((d) => {
                   const active = maxDepth === d;
@@ -280,7 +298,7 @@ export function DirectoryScannerModal({
                             : theme.colors.foregroundMuted,
                         }}
                       >
-                        {d}层
+                        {tr(`${d}层`, `Depth ${d}`)}
                       </Text>
                     </Pressable>
                   );
@@ -319,7 +337,7 @@ export function DirectoryScannerModal({
                     color: theme.colors.foreground,
                   }}
                 >
-                  包含一级普通子目录
+                  {tr("包含一级普通子目录", "Include non-Git direct children")}
                 </Text>
               </Pressable>
             </View>
@@ -361,7 +379,9 @@ export function DirectoryScannerModal({
                     color: theme.colors.accentForeground,
                   }}
                 >
-                  {scanMutation.isPending ? "扫描中..." : "扫描子目录与 Git 仓库"}
+                  {scanMutation.isPending
+                    ? tr("扫描中...", "Scanning...")
+                    : tr("扫描子目录与 Git 仓库", "Scan Subfolders & Git Repos")}
                 </Text>
               </Pressable>
 
@@ -392,7 +412,7 @@ export function DirectoryScannerModal({
                     color: theme.colors.foreground,
                   }}
                 >
-                  直接添加输入路径为子空间
+                  {tr("直接添加输入路径为子空间", "Add entered paths directly")}
                 </Text>
               </Pressable>
             </View>
@@ -439,7 +459,10 @@ export function DirectoryScannerModal({
                       color: theme.colors.foreground,
                     }}
                   >
-                    扫描结果（共 {scannedItems.length} 项，已选 {selectedPaths.size} 项）
+                    {tr(
+                      `扫描结果（共 ${scannedItems.length} 项，已选 ${selectedPaths.size} 项）`,
+                      `Results (${scannedItems.length} found, ${selectedPaths.size} selected)`,
+                    )}
                   </Text>
                   <View style={{ flexDirection: "row", gap: 6 }}>
                     <Pressable
@@ -461,7 +484,7 @@ export function DirectoryScannerModal({
                           color: theme.colors.foregroundMuted,
                         }}
                       >
-                        全选
+                        {tr("全选", "All")}
                       </Text>
                     </Pressable>
                     <Pressable
@@ -489,7 +512,7 @@ export function DirectoryScannerModal({
                           color: theme.colors.foregroundMuted,
                         }}
                       >
-                        仅选 Git
+                        {tr("仅选 Git", "Git only")}
                       </Text>
                     </Pressable>
                     <Pressable
@@ -509,7 +532,7 @@ export function DirectoryScannerModal({
                           color: theme.colors.foregroundMuted,
                         }}
                       >
-                        清空
+                        {tr("清空", "Clear")}
                       </Text>
                     </Pressable>
                   </View>
@@ -532,7 +555,7 @@ export function DirectoryScannerModal({
                         color: theme.colors.foregroundMuted,
                       }}
                     >
-                      未发现符合条件的 Git 仓库或子目录
+                      {tr("未发现符合条件的 Git 仓库或子目录", "No matching Git repos or subdirectories found")}
                     </Text>
                   </View>
                 ) : (
@@ -630,7 +653,7 @@ export function DirectoryScannerModal({
                                       color: theme.colors.statusSuccess,
                                     }}
                                   >
-                                    已有 .rwiki
+                                    {tr("已有 .rwiki", "Has .rwiki")}
                                   </Text>
                                 </View>
                               )}
@@ -641,7 +664,7 @@ export function DirectoryScannerModal({
                                     color: theme.colors.foregroundMuted,
                                   }}
                                 >
-                                  已加入子空间
+                                  {tr("已加入子空间", "Already added")}
                                 </Text>
                               )}
                             </View>
@@ -704,7 +727,10 @@ export function DirectoryScannerModal({
                           color: theme.colors.accentForeground,
                         }}
                       >
-                        加入独立子空间 ({selectedItems.length})
+                        {tr(
+                          `加入独立子空间 (${selectedItems.length})`,
+                          `Add as Sub-spaces (${selectedItems.length})`,
+                        )}
                       </Text>
                     </Pressable>
 
@@ -736,7 +762,10 @@ export function DirectoryScannerModal({
                             color: theme.colors.accentForeground,
                           }}
                         >
-                          组合为大 Wiki ({selectedItems.length})
+                          {tr(
+                            `组合为大 Wiki (${selectedItems.length})`,
+                            `Combine into Composite (${selectedItems.length})`,
+                          )}
                         </Text>
                       </Pressable>
                     )}

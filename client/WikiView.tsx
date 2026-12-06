@@ -42,7 +42,9 @@ import { type WikiLanguage, repowikiSettings } from "../shared/settings";
 import { CompositeSpaceModal } from "./CompositeSpaceModal";
 import { DirectoryScannerModal } from "./DirectoryScannerModal";
 import { ExportConfigModal } from "./ExportConfigModal";
-import { formatZhDateTime } from "./format";
+import { formatDateTime } from "./format";
+import { useUiLocale } from "./i18n";
+import { InstallRwikiConfirmModal } from "./InstallRwikiConfirmModal";
 import { WikiLobby } from "./WikiLobby";
 import { WikiReader, WikiTabBar, type WikiTab } from "./WikiReader";
 import { flattenWikiTreeEntries, WikiTree } from "./WikiTree";
@@ -139,6 +141,7 @@ export function WikiView({
   lockedProject,
   onOpenSettings,
 }: WikiViewProps) {
+  const { locale, tr } = useUiLocale();
   const toast = useToast();
   const queryClient = useQueryClient();
   const settingsState = useSettings(repowikiSettings);
@@ -168,6 +171,7 @@ export function WikiView({
     Array<{ moduleName: string; sourcePath: string; isGitRepo: boolean }>
   >([]);
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
   const restoredProjectRef = useRef<string>("");
   const [mobileShowDetail, setMobileShowDetail] = useState(
     Boolean(initialEntryId),
@@ -351,9 +355,15 @@ export function WikiView({
       }),
     onSuccess: async (res, folder) => {
       if (res.ok) {
-        toast.show(`已移除子空间「${folder.name}」（本地文件不受影响）`, {
-          variant: "success",
-        });
+        toast.show(
+          tr(
+            `已移除子空间「${folder.name}」（本地文件不受影响）`,
+            `Removed sub-space "${folder.name}" (local files untouched)`,
+          ),
+          {
+            variant: "success",
+          },
+        );
         if (normalizePath(selectedRoot) === normalizePath(folder.path)) {
           handleSwitchSpace(projectRoot);
         }
@@ -364,7 +374,7 @@ export function WikiView({
           queryKey: ["repowiki", "lobby-summaries"],
         });
       } else {
-        toast.error("移除子空间失败");
+        toast.error(tr("移除子空间失败", "Failed to remove sub-space"));
       }
     },
     onError: (err) => {
@@ -511,10 +521,19 @@ export function WikiView({
       });
       toast.show(
         vars.only
-          ? `已启动生成条目「${vars.only}」`
+          ? tr(
+              `已启动生成条目「${vars.only}」`,
+              `Started generating entry "${vars.only}"`,
+            )
           : vars.replanCatalog
-            ? `已清空旧文档并重新生成 (${targetLang})`
-            : `已启动 rwiki ${snapshot.action} (${targetLang})`,
+            ? tr(
+                `已清空旧文档并重新生成 (${targetLang})`,
+                `Cleared previous docs and regenerating (${targetLang})`,
+              )
+            : tr(
+                `已启动 rwiki ${snapshot.action} (${targetLang})`,
+                `Started rwiki ${snapshot.action} (${targetLang})`,
+              ),
         {
           variant: "info",
         },
@@ -553,7 +572,10 @@ export function WikiView({
         ) {
           pendingGenerateAfterInit.current = false;
           toast.show(
-            `初始化完成，正在自动生成 ${activeLanguage === "zh-CN" ? "简体中文" : "English"} Repo Wiki...`,
+            tr(
+              `初始化完成，正在自动生成 ${activeLanguage === "zh-CN" ? "简体中文" : "English"} Repo Wiki...`,
+              `Initialized. Automatically generating ${activeLanguage === "zh-CN" ? "Simplified Chinese" : "English"} Repo Wiki...`,
+            ),
             {
               variant: "info",
             },
@@ -689,9 +711,15 @@ export function WikiView({
   const handleGenerateSingleEntry = useCallback(
     (entryId: string) => {
       if (isGenerating || actionMutation.isPending) {
-        toast.show("当前已有生成任务在运行，请等待或先暂停", {
-          variant: "info",
-        });
+        toast.show(
+          tr(
+            "当前已有生成任务在运行，请等待或先暂停",
+            "A generation task is already running. Wait or pause it first.",
+          ),
+          {
+            variant: "info",
+          },
+        );
         return;
       }
       actionMutation.mutate({
@@ -715,21 +743,38 @@ export function WikiView({
 
       if (!isReady) {
         if (task?.status === "running") {
-          toast.show(`「${title}」正在生成中，完成后即可直接阅读`, {
-            variant: "info",
-          });
+          toast.show(
+            tr(
+              `「${title}」正在生成中，完成后即可直接阅读`,
+              `"${title}" is generating and will be ready to read shortly`,
+            ),
+            {
+              variant: "info",
+            },
+          );
           return;
         }
         if (task?.status === "failed" || task?.status === "rejected") {
           if (isGenerating) {
-            toast.error(`「${title}」生成失败：${task.error || "请查看日志"}`);
+            toast.error(
+              tr(
+                `「${title}」生成失败：${task.error || "请查看日志"}`,
+                `"${title}" failed: ${task.error || "Check run logs"}`,
+              ),
+            );
           } else {
             handleGenerateSingleEntry(entryId);
           }
           return;
         }
         if (isGenerating) {
-          toast.show(`「${title}」正在排队等待生成`, { variant: "info" });
+          toast.show(
+            tr(
+              `「${title}」正在排队等待生成`,
+              `"${title}" is queued for generation`,
+            ),
+            { variant: "info" },
+          );
           return;
         }
         handleGenerateSingleEntry(entryId);
@@ -844,12 +889,18 @@ export function WikiView({
       void overviewQuery.refetch();
       if (res.ok) {
         toast.show(
-          `校验通过：${res.counts.fresh}/${res.counts.total} fresh，0 errors`,
+          tr(
+            `校验通过：${res.counts.fresh}/${res.counts.total} fresh，0 errors`,
+            `Verified: ${res.counts.fresh}/${res.counts.total} fresh, 0 errors`,
+          ),
           { variant: "success" },
         );
       } else {
         toast.error(
-          `校验发现 ${res.errors} 错误 / ${res.warnings} 警告（${res.counts.stale} stale）`,
+          tr(
+            `校验发现 ${res.errors} 错误 / ${res.warnings} 警告（${res.counts.stale} stale）`,
+            `Verification found ${res.errors} errors / ${res.warnings} warnings (${res.counts.stale} stale)`,
+          ),
         );
       }
     },
@@ -871,8 +922,11 @@ export function WikiView({
       });
       toast.show(
         reason === "pause"
-          ? "已暂停生成，可随时点击「继续生成」从断点续跑"
-          : "已停止当前生成任务",
+          ? tr(
+              "已暂停生成，可随时点击「继续生成」从断点续跑",
+              'Generation paused. Click "Resume" anytime to continue.',
+            )
+          : tr("已停止当前生成任务", "Stopped current generation job"),
         { variant: "warning" },
       );
     },
@@ -912,7 +966,9 @@ export function WikiView({
         );
         toast.show(res.message, { variant: "success" });
       } else {
-        toast.error("移除子空间失败");
+        toast.error(
+          res.message || tr("切换自动更新失败", "Failed to toggle auto-update"),
+        );
       }
       void queryClient.invalidateQueries({
         queryKey: ["repowiki", "overview", selectedRoot],
@@ -931,7 +987,9 @@ export function WikiView({
         await queryClient.invalidateQueries({ queryKey: ["repowiki"] });
         await overviewQuery.refetch();
       } else {
-        toast.error("移除子空间失败");
+        toast.error(
+          res.message || tr("安装 rwiki 失败", "Failed to install rwiki"),
+        );
       }
     },
     onError: (err) => {
@@ -957,9 +1015,13 @@ export function WikiView({
         tasks.push(readQuery.refetch());
       }
       await Promise.all(tasks);
-      toast.show("已刷新 Repo Wiki", { variant: "success" });
+      toast.show(tr("已刷新 Repo Wiki", "Refreshed Repo Wiki"), {
+        variant: "success",
+      });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "刷新失败");
+      toast.error(
+        err instanceof Error ? err.message : tr("刷新失败", "Refresh failed"),
+      );
     } finally {
       setIsRefreshing(false);
     }
@@ -974,11 +1036,15 @@ export function WikiView({
     );
     if (ok) {
       toast.show(
-        nextValue ? "已开启智能体引用" : "已关闭智能体引用",
+        nextValue
+          ? tr("已开启智能体引用", "Enabled agent citation")
+          : tr("已关闭智能体引用", "Disabled agent citation"),
         { variant: "success" },
       );
     } else {
-      toast.error(settingsState.saveError || "保存设置失败");
+      toast.error(
+        settingsState.saveError || tr("保存设置失败", "Failed to save settings"),
+      );
     }
   };
 
@@ -1008,7 +1074,7 @@ export function WikiView({
   }
 
   const displayProjectName =
-    selectedProjectName || overview?.projectName || "项目";
+    selectedProjectName || overview?.projectName || tr("项目", "Project");
   const isWorktreeActive = Boolean(
     worktreePath &&
       normalizePath(selectedRoot) === normalizePath(worktreePath) &&
@@ -1019,7 +1085,7 @@ export function WikiView({
     : activeFolderSpace
       ? activeFolderSpace.name
       : isWorktreeActive
-        ? worktreeLabel || "当前 Worktree"
+        ? worktreeLabel || tr("当前 Worktree", "Current Worktree")
         : normalizePath(selectedRoot) === normalizePath(projectRoot)
           ? displayProjectName
           : selectedRoot.split(/[\\/]/).filter(Boolean).pop() ||
@@ -1056,20 +1122,23 @@ export function WikiView({
       : true;
 
   const stageTitle = (() => {
-    if (isPaused) return "已暂停";
+    if (isPaused) return tr("已暂停", "Paused");
     if (!isGenerating) return "";
-    if (activeJob?.action === "init") return "初始化中";
+    if (activeJob?.action === "init") return tr("初始化中", "Initializing");
     switch (progress?.stage) {
       case "initializing":
-        return "初始化中";
+        return tr("初始化中", "Initializing");
       case "catalog_planning":
         return progress.catalogDepth > 0
-          ? `生成目录中（第 ${progress.catalogDepth} 级）`
-          : "生成目录中";
+          ? tr(
+              `生成目录中（第 ${progress.catalogDepth} 级）`,
+              `Planning catalog (level ${progress.catalogDepth})`,
+            )
+          : tr("生成目录中", "Planning catalog");
       case "generating":
-        return "生成文档中";
+        return tr("生成文档中", "Generating docs");
       default:
-        return "初始化中";
+        return tr("初始化中", "Initializing");
     }
   })();
 
@@ -1095,33 +1164,59 @@ export function WikiView({
     if (progress?.stage === "catalog_planning") {
       if (progress.message) return progress.message;
       if (progress.catalogPlanned > 0) {
-        return `已规划 ${progress.catalogPlanned} 个目录节点，正在逐级展开子目录...`;
+        return tr(
+          `已规划 ${progress.catalogPlanned} 个目录节点，正在逐级展开子目录...`,
+          `Planned ${progress.catalogPlanned} catalog nodes, expanding sections...`,
+        );
       }
-      return "正在生成第 1 级文档目录结构...";
+      return tr(
+        "正在生成第 1 级文档目录结构...",
+        "Planning top-level documentation catalog...",
+      );
     }
     if (progress && progress.total > 0) {
       const pct = progress.percent.toFixed(1);
       if (isPaused) {
-        return `已暂停，已完成 ${progress.completed}/${progress.total} (${pct}%)，可随时从断点继续`;
+        return tr(
+          `已暂停，已完成 ${progress.completed}/${progress.total} (${pct}%)，可随时从断点继续`,
+          `Paused at ${progress.completed}/${progress.total} (${pct}%). Resume anytime.`,
+        );
       }
-      return `正在生成，已完成 ${progress.completed}/${progress.total} (${pct}%)，处理中 ${progress.running}，失败 ${progress.failed}`;
+      return tr(
+        `正在生成，已完成 ${progress.completed}/${progress.total} (${pct}%)，处理中 ${progress.running}，失败 ${progress.failed}`,
+        `Generating ${progress.completed}/${progress.total} (${pct}%), running ${progress.running}, failed ${progress.failed}`,
+      );
     }
     if (progress?.message) return progress.message;
-    if (activeJob?.action === "init") return "正在初始化 .rwiki 工作区配置...";
-    return "正在初始化分析代码仓库结构...";
+    if (activeJob?.action === "init") {
+      return tr(
+        "正在初始化 .rwiki 工作区配置...",
+        "Initializing .rwiki workspace config...",
+      );
+    }
+    return tr(
+      "正在初始化分析代码仓库结构...",
+      "Analyzing repository structure...",
+    );
   })();
 
   const statusPillText = isGenerating
     ? progress && progress.total > 0
-      ? `正在生成 ${progress.completed}/${progress.total}`
-      : "正在生成..."
+      ? tr(
+          `正在生成 ${progress.completed}/${progress.total}`,
+          `Generating ${progress.completed}/${progress.total}`,
+        )
+      : tr("正在生成...", "Generating...")
     : isPaused
-      ? `已暂停 ${progress?.completed ?? 0}/${progress?.total ?? 0}`
+      ? tr(
+          `已暂停 ${progress?.completed ?? 0}/${progress?.total ?? 0}`,
+          `Paused ${progress?.completed ?? 0}/${progress?.total ?? 0}`,
+        )
       : !hasEntries
-        ? "未生成"
+        ? tr("未生成", "Not generated")
         : needsUpdate
-          ? "待更新"
-          : "已生成";
+          ? tr("待更新", "Needs update")
+          : tr("已生成", "Ready");
   const statusPillColor = isGenerating
     ? theme.colors.accent
     : isPaused
@@ -1136,13 +1231,13 @@ export function WikiView({
 
   const rwikiMissing = Boolean(overview && !overview.rwikiAvailable);
   const activeLanguageLabel =
-    activeLanguage === "zh-CN" ? "简体中文" : "English";
+    activeLanguage === "zh-CN" ? tr("简体中文", "Chinese (zh-CN)") : "English";
   const availableLanguages = overview?.availableLanguages ?? [];
   const isSecondaryLanguage = Boolean(overview?.isSecondaryLanguage);
 
   const handlePrimaryGenerateOrUpdate = () => {
     if (rwikiMissing) {
-      installMutation.mutate();
+      setInstallConfirmOpen(true);
       return;
     }
     if (isGenerating) return;
@@ -1165,17 +1260,32 @@ export function WikiView({
 
   const primaryButtonLabel = rwikiMissing
     ? installMutation.isPending
-      ? "正在安装 rwiki..."
-      : "一键安装 rwiki"
+      ? tr("正在安装 rwiki...", "Installing rwiki...")
+      : tr("一键安装 rwiki", "Install rwiki")
     : isGenerating
-      ? `正在执行 ${activeJob?.action ?? "generate"} (${activeLanguageLabel})...`
+      ? tr(
+          `正在执行 ${activeJob?.action ?? "generate"} (${activeLanguageLabel})...`,
+          `Running ${activeJob?.action ?? "generate"} (${activeLanguageLabel})...`,
+        )
       : isPaused
-        ? `继续生成 ${activeLanguageLabel} Repo Wiki`
+        ? tr(
+            `继续生成 ${activeLanguageLabel} Repo Wiki`,
+            `Resume ${activeLanguageLabel} Repo Wiki`,
+          )
         : !initialized
-          ? `初始化并生成 ${activeLanguageLabel} Repo Wiki`
+          ? tr(
+              `初始化并生成 ${activeLanguageLabel} Repo Wiki`,
+              `Initialize & Generate ${activeLanguageLabel} Repo Wiki`,
+            )
           : counts.total === 0
-            ? `生成 ${activeLanguageLabel} Repo Wiki`
-            : `更新 ${activeLanguageLabel} Repo Wiki`;
+            ? tr(
+                `生成 ${activeLanguageLabel} Repo Wiki`,
+                `Generate ${activeLanguageLabel} Repo Wiki`,
+              )
+            : tr(
+                `更新 ${activeLanguageLabel} Repo Wiki`,
+                `Update ${activeLanguageLabel} Repo Wiki`,
+              );
 
   const showSidebarColumn = compact ? !mobileShowDetail : !sidebarCollapsed;
   const showDetailColumn = !compact || mobileShowDetail;
@@ -1191,7 +1301,10 @@ export function WikiView({
       ? activeJob.summary
       : overview?.error ||
         (overview && !overview.rwikiAvailable
-          ? "未检测到本机 rwiki CLI，请在 Provider 设置中配置可执行路径。"
+          ? tr(
+              "未检测到本机 rwiki CLI，请在 Provider 设置中配置可执行路径。",
+              "Local rwiki CLI not found. Install it or configure its path in Provider Settings.",
+            )
           : null);
 
   return (
@@ -1220,7 +1333,10 @@ export function WikiView({
           {!lockedProject && (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="返回 Repo Wiki 项目大厅"
+              accessibilityLabel={tr(
+                "返回 Repo Wiki 项目大厅",
+                "Back to Repo Wiki Lobby",
+              )}
               onPress={() => {
                 setProjectRoot("");
                 setSelectedRoot("");
@@ -1319,7 +1435,7 @@ export function WikiView({
             {(
               [
                 { value: "en", label: "EN" },
-                { value: "zh-CN", label: "中文" },
+                { value: "zh-CN", label: tr("中文", "ZH") },
               ] as const
             ).map((opt) => {
               const active = activeLanguage === opt.value;
@@ -1328,7 +1444,10 @@ export function WikiView({
                 <Pressable
                   key={`top-lang-${opt.value}`}
                   accessibilityRole="button"
-                  accessibilityLabel={`切换为 ${opt.label} Wiki`}
+                  accessibilityLabel={tr(
+                    `切换为 ${opt.label} Wiki`,
+                    `Switch to ${opt.label} Wiki`,
+                  )}
                   onPress={() => handleSelectLanguage(opt.value)}
                   style={{
                     flexDirection: "row",
@@ -1371,7 +1490,10 @@ export function WikiView({
           {initialized && !rwikiMissing && (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`重新生成全部 ${activeLanguageLabel} Repo Wiki`}
+              accessibilityLabel={tr(
+                `重新生成全部 ${activeLanguageLabel} Repo Wiki`,
+                `Regenerate all ${activeLanguageLabel} Repo Wiki`,
+              )}
               disabled={isGenerating || actionMutation.isPending}
               onPress={() =>
                 actionMutation.mutate({
@@ -1407,7 +1529,7 @@ export function WikiView({
                     color: theme.colors.foreground,
                   }}
                 >
-                  重新生成
+                  {tr("重新生成", "Regenerate")}
                 </Text>
               )}
             </Pressable>
@@ -1415,7 +1537,7 @@ export function WikiView({
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="刷新 Wiki"
+            accessibilityLabel={tr("刷新 Wiki", "Refresh Wiki")}
             disabled={isRefreshing || overviewQuery.isFetching}
             onPress={() => void handleRefresh()}
             style={{
@@ -1446,14 +1568,14 @@ export function WikiView({
               <Text
                 style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
               >
-                刷新中
+                {tr("刷新中", "Refreshing")}
               </Text>
             )}
           </Pressable>
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="查看运行日志"
+            accessibilityLabel={tr("查看运行日志", "View Run Logs")}
             onPress={() => setLogsModalOpen(true)}
             style={{
               width: 30,
@@ -1475,7 +1597,7 @@ export function WikiView({
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Provider 设置"
+            accessibilityLabel={tr("Provider 设置", "Provider Settings")}
             onPress={onOpenSettings}
             style={{
               width: 30,
@@ -1499,7 +1621,9 @@ export function WikiView({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={
-                sidebarCollapsed ? "展开左侧目录栏" : "收起左侧目录栏"
+                sidebarCollapsed
+                  ? tr("展开左侧目录栏", "Expand sidebar")
+                  : tr("收起左侧目录栏", "Collapse sidebar")
               }
               onPress={() => setSidebarCollapsed((v) => !v)}
               style={{
@@ -1556,7 +1680,10 @@ export function WikiView({
             normalizePath(worktreePath) !== normalizePath(projectRoot) && (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`切换到当前 Worktree Wiki：${worktreeLabel || "Worktree"}`}
+                accessibilityLabel={tr(
+                  `切换到当前 Worktree Wiki：${worktreeLabel || "Worktree"}`,
+                  `Switch to Worktree Wiki: ${worktreeLabel || "Worktree"}`,
+                )}
                 onPress={() => handleSwitchSpace(worktreePath)}
                 style={{
                   flexDirection: "row",
@@ -1594,7 +1721,7 @@ export function WikiView({
                     maxWidth: 160,
                   }}
                 >
-                  Worktree · {worktreeLabel || "分支"}
+                  Worktree · {worktreeLabel || tr("分支", "Branch")}
                 </Text>
               </Pressable>
             )}
@@ -1603,7 +1730,10 @@ export function WikiView({
           {!rootClaimedByComposite && (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`切换到项目根目录 Wiki：${displayProjectName}`}
+              accessibilityLabel={tr(
+                `切换到项目根目录 Wiki：${displayProjectName}`,
+                `Switch to Project Root Wiki: ${displayProjectName}`,
+              )}
               onPress={() => handleSwitchSpace(projectRoot)}
               style={{
                 flexDirection: "row",
@@ -1650,7 +1780,7 @@ export function WikiView({
                       : theme.colors.foregroundMuted,
                 }}
               >
-                项目根目录
+                {tr("项目根目录", "Project Root")}
               </Text>
             </Pressable>
           )}
@@ -1678,7 +1808,10 @@ export function WikiView({
               >
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`切换到组合 Wiki：${comp.name}`}
+                  accessibilityLabel={tr(
+                    `切换到组合 Wiki：${comp.name}`,
+                    `Switch to Composite Wiki: ${comp.name}`,
+                  )}
                   onPress={() => handleSwitchSpace(comp.rootPath)}
                   style={{
                     flexDirection: "row",
@@ -1722,7 +1855,10 @@ export function WikiView({
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`编辑组合 Wiki：${comp.name}`}
+                  accessibilityLabel={tr(
+                    `编辑组合 Wiki：${comp.name}`,
+                    `Edit Composite Wiki: ${comp.name}`,
+                  )}
                   onPress={() => {
                     setEditingComposite(comp);
                     setCompositeDraftMembers([]);
@@ -1771,7 +1907,10 @@ export function WikiView({
                 >
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`切换到子空间 Wiki：${folder.name}`}
+                    accessibilityLabel={tr(
+                      `切换到子空间 Wiki：${folder.name}`,
+                      `Switch to Sub-Space Wiki: ${folder.name}`,
+                    )}
                     onPress={() => handleSwitchSpace(folder.path)}
                     style={{
                       flexDirection: "row",
@@ -1810,7 +1949,10 @@ export function WikiView({
                   {active && (
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`移除子空间 ${folder.name}`}
+                      accessibilityLabel={tr(
+                        `移除子空间 ${folder.name}`,
+                        `Remove sub-space ${folder.name}`,
+                      )}
                       disabled={removeFolderMutation.isPending}
                       onPress={() => removeFolderMutation.mutate(folder)}
                       style={{
@@ -1834,7 +1976,10 @@ export function WikiView({
           {/* Action: Scan Git / Add Sub-Directories */}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="扫描 Git 仓库或添加子目录"
+            accessibilityLabel={tr(
+              "扫描 Git 仓库或添加子目录",
+              "Scan Git repos or add folders",
+            )}
             onPress={() => setScannerModalOpen(true)}
             style={{
               flexDirection: "row",
@@ -1856,14 +2001,17 @@ export function WikiView({
                 color: theme.colors.foreground,
               }}
             >
-              + 扫描 Git / 目录
+              {tr("+ 扫描 Git / 目录", "+ Scan Git / Folders")}
             </Text>
           </Pressable>
 
           {/* Action: Create Composite Wiki */}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="组合多个目录生成大 Wiki"
+            accessibilityLabel={tr(
+              "组合多个目录生成大 Wiki",
+              "Combine folders into a Composite Wiki",
+            )}
             onPress={() => {
               setEditingComposite(null);
               setCompositeDraftMembers([]);
@@ -1889,7 +2037,7 @@ export function WikiView({
                 color: theme.colors.foreground,
               }}
             >
-              + 组合大 Wiki
+              {tr("+ 组合大 Wiki", "+ Composite Wiki")}
             </Text>
           </Pressable>
         </ScrollView>
@@ -1925,9 +2073,12 @@ export function WikiView({
                 }}
               >
                 {activeCompositeSpace.mode === "shared-parent"
-                  ? "共享父目录"
-                  : "镜像组合"}
-                {" · "}成员模块（点击切独立 Wiki）：
+                  ? tr("共享父目录", "Shared Parent")
+                  : tr("镜像组合", "Mirror Composite")}
+                {tr(
+                  " · 成员模块（点击切独立 Wiki）：",
+                  " · Modules (click for standalone Wiki):",
+                )}
               </Text>
             </View>
             {activeCompositeSpace.members
@@ -1936,7 +2087,10 @@ export function WikiView({
                 <Pressable
                   key={member.id}
                   accessibilityRole="button"
-                  accessibilityLabel={`打开成员独立 Wiki：${member.moduleName}`}
+                  accessibilityLabel={tr(
+                    `打开成员独立 Wiki：${member.moduleName}`,
+                    `Open standalone Wiki: ${member.moduleName}`,
+                  )}
                   onPress={() => handleSwitchSpace(member.sourcePath)}
                   style={{
                     flexDirection: "row",
@@ -1971,7 +2125,10 @@ export function WikiView({
               ))}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="编辑组合 Wiki 成员"
+              accessibilityLabel={tr(
+                "编辑组合 Wiki 成员",
+                "Edit Composite Wiki Members",
+              )}
               onPress={() => {
                 setEditingComposite(activeCompositeSpace);
                 setCompositeDraftMembers([]);
@@ -1992,7 +2149,7 @@ export function WikiView({
                   color: theme.colors.accent,
                 }}
               >
-                编辑成员
+                {tr("编辑成员", "Edit Members")}
               </Text>
             </Pressable>
           </ScrollView>
@@ -2043,7 +2200,10 @@ export function WikiView({
                 style={{ fontSize: 12, color: theme.colors.foregroundMuted }}
               >
                 {progress && progress.total > 0
-                  ? `${progress.completed}/${progress.total} (${progress.percent.toFixed(1)}%) · 处理中 ${progress.running}${progress.failed > 0 ? ` · 失败 ${progress.failed}` : ""}`
+                  ? tr(
+                      `${progress.completed}/${progress.total} (${progress.percent.toFixed(1)}%) · 处理中 ${progress.running}${progress.failed > 0 ? ` · 失败 ${progress.failed}` : ""}`,
+                      `${progress.completed}/${progress.total} (${progress.percent.toFixed(1)}%) · running ${progress.running}${progress.failed > 0 ? ` · failed ${progress.failed}` : ""}`,
+                    )
                   : stageSubtitle}
               </Text>
               {cacheHitText && (
@@ -2062,7 +2222,7 @@ export function WikiView({
                       color: theme.colors.statusSuccess,
                     }}
                   >
-                    缓存命中 {cacheHitText}
+                    {tr(`缓存命中 ${cacheHitText}`, `Cache hit ${cacheHitText}`)}
                   </Text>
                 </View>
               )}
@@ -2071,7 +2231,7 @@ export function WikiView({
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="查看实时日志"
+                accessibilityLabel={tr("查看实时日志", "View live logs")}
                 onPress={() => setLogsModalOpen(true)}
                 style={{
                   paddingHorizontal: 8,
@@ -2083,12 +2243,12 @@ export function WikiView({
                 }}
               >
                 <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
-                  日志
+                  {tr("日志", "Logs")}
                 </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="暂停生成"
+                accessibilityLabel={tr("暂停生成", "Pause generation")}
                 disabled={cancelMutation.isPending}
                 onPress={() => cancelMutation.mutate("pause")}
                 style={{
@@ -2106,12 +2266,12 @@ export function WikiView({
                     color: theme.colors.accentForeground,
                   }}
                 >
-                  暂停
+                  {tr("暂停", "Pause")}
                 </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="取消任务"
+                accessibilityLabel={tr("取消任务", "Cancel job")}
                 disabled={cancelMutation.isPending}
                 onPress={() => cancelMutation.mutate("cancel")}
                 style={{
@@ -2130,7 +2290,7 @@ export function WikiView({
                     color: theme.colors.foregroundMuted,
                   }}
                 >
-                  取消
+                  {tr("取消", "Cancel")}
                 </Text>
               </Pressable>
             </View>
@@ -2183,7 +2343,7 @@ export function WikiView({
                   color: theme.colors.statusDanger,
                 }}
               >
-                知识生成或读取存在异常
+                {tr("知识生成或读取存在异常", "Wiki generation or read error")}
               </Text>
             </View>
             <Text
@@ -2198,9 +2358,9 @@ export function WikiView({
             {rwikiMissing && (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="一键安装 rwiki"
+                accessibilityLabel={tr("一键安装 rwiki", "Install rwiki")}
                 disabled={installMutation.isPending}
-                onPress={() => installMutation.mutate()}
+                onPress={() => setInstallConfirmOpen(true)}
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
@@ -2224,14 +2384,16 @@ export function WikiView({
                     color: theme.colors.accentForeground,
                   }}
                 >
-                  {installMutation.isPending ? "安装中..." : "一键安装 rwiki"}
+                  {installMutation.isPending
+                    ? tr("安装中...", "Installing...")
+                    : tr("一键安装 rwiki", "Install rwiki")}
                 </Text>
               </Pressable>
             )}
             {!rwikiMissing && progressFailedCount > 0 && (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="续跑失败词条"
+                accessibilityLabel={tr("续跑失败词条", "Retry failed entries")}
                 disabled={actionMutation.isPending}
                 onPress={() =>
                   actionMutation.mutate({
@@ -2262,13 +2424,16 @@ export function WikiView({
                     color: theme.colors.accentForeground,
                   }}
                 >
-                  续跑失败词条 ({progressFailedCount})
+                  {tr(
+                    `续跑失败词条 (${progressFailedCount})`,
+                    `Retry failed (${progressFailedCount})`,
+                  )}
                 </Text>
               </Pressable>
             )}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="查看错误日志"
+              accessibilityLabel={tr("查看错误日志", "View error logs")}
               onPress={() => setLogsModalOpen(true)}
               style={{
                 paddingHorizontal: 9,
@@ -2280,7 +2445,7 @@ export function WikiView({
               }}
             >
               <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
-                查看日志
+                {tr("查看日志", "View Logs")}
               </Text>
             </Pressable>
           </View>
@@ -2343,7 +2508,7 @@ export function WikiView({
                     onSubmitEditing={() =>
                       setSubmittedQuery(searchInput.trim())
                     }
-                    placeholder="搜索 Wiki 页面"
+                    placeholder={tr("搜索 Wiki 页面", "Search Wiki pages")}
                     placeholderTextColor={theme.colors.foregroundMuted}
                     style={{
                       flex: 1,
@@ -2355,7 +2520,7 @@ export function WikiView({
                   {searchInput.length > 0 && (
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel="清空搜索"
+                      accessibilityLabel={tr("清空搜索", "Clear search")}
                       onPress={() => {
                         setSearchInput("");
                         setSubmittedQuery("");
@@ -2398,7 +2563,9 @@ export function WikiView({
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={
-                      allTreeCollapsed ? "展开全部目录" : "折叠全部目录"
+                      allTreeCollapsed
+                        ? tr("展开全部目录", "Expand all sections")
+                        : tr("折叠全部目录", "Collapse all sections")
                     }
                     onPress={() =>
                       setTreeCollapseCmd((prev) => ({
@@ -2432,7 +2599,7 @@ export function WikiView({
               <View style={{ paddingHorizontal: 10, paddingBottom: 6 }}>
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="Repo Wiki 概览"
+                  accessibilityLabel={tr("Repo Wiki 概览", "Repo Wiki Overview")}
                   onPress={() => {
                     setSelectedEntryId("");
                     setMobileShowDetail(true);
@@ -2472,7 +2639,7 @@ export function WikiView({
                         color: theme.colors.foreground,
                       }}
                     >
-                      Repo Wiki 概览
+                      {tr("Repo Wiki 概览", "Repo Wiki Overview")}
                     </Text>
                   </View>
 
@@ -2513,11 +2680,14 @@ export function WikiView({
                           color: theme.colors.foregroundMuted,
                         }}
                       >
-                        搜索结果（{searchQuery.data?.hits.length ?? 0}）
+                        {tr(
+                          `搜索结果（${searchQuery.data?.hits.length ?? 0}）`,
+                          `Search Results (${searchQuery.data?.hits.length ?? 0})`,
+                        )}
                       </Text>
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel="返回目录树"
+                        accessibilityLabel={tr("返回目录树", "Back to catalog tree")}
                         onPress={() => {
                           setSearchInput("");
                           setSubmittedQuery("");
@@ -2526,7 +2696,7 @@ export function WikiView({
                         <Text
                           style={{ fontSize: 11, color: theme.colors.accent }}
                         >
-                          清除
+                          {tr("清除", "Clear")}
                         </Text>
                       </Pressable>
                     </View>
@@ -2541,7 +2711,10 @@ export function WikiView({
                           paddingVertical: 10,
                         }}
                       >
-                        未找到与「{submittedQuery}」匹配的条目
+                        {tr(
+                          `未找到与「${submittedQuery}」匹配的条目`,
+                          `No entries matching "${submittedQuery}"`,
+                        )}
                       </Text>
                     ) : (
                       searchQuery.data!.hits.map((hit) => {
@@ -2620,10 +2793,19 @@ export function WikiView({
                       }}
                     >
                       {isGenerating
-                        ? "还没有可读取的 Wiki 页面"
+                        ? tr(
+                            "还没有可读取的 Wiki 页面",
+                            "No readable Wiki pages yet",
+                          )
                         : initialized
-                          ? `当前 ${activeLanguageLabel} 知识库暂无条目，点击右侧生成。`
-                          : `尚未生成 ${activeLanguageLabel} Wiki，点击右侧一键生成。`}
+                          ? tr(
+                              `当前 ${activeLanguageLabel} 知识库暂无条目，点击右侧生成。`,
+                              `No ${activeLanguageLabel} entries yet. Generate from the right panel.`,
+                            )
+                          : tr(
+                              `尚未生成 ${activeLanguageLabel} Wiki，点击右侧一键生成。`,
+                              `${activeLanguageLabel} Wiki has not been generated yet. Click Generate on the right.`,
+                            )}
                     </Text>
                     {isGenerating && (
                       <Text
@@ -2634,9 +2816,15 @@ export function WikiView({
                           textAlign: "center",
                         }}
                       >
-                        {stageTitle === "生成目录中"
-                          ? "正在规划目录结构..."
-                          : "正在初始化分析代码仓库..."}
+                        {progress?.stage === "catalog_planning"
+                          ? tr(
+                              "正在规划目录结构...",
+                              "Planning documentation catalog...",
+                            )
+                          : tr(
+                              "正在初始化分析代码仓库...",
+                              "Analyzing repository structure...",
+                            )}
                       </Text>
                     )}
                   </View>
@@ -2649,7 +2837,10 @@ export function WikiView({
           {!compact && !sidebarCollapsed && (
             <View
               {...splitterPanResponder.panHandlers}
-              accessibilityLabel="拖动调整 Wiki 目录栏宽度"
+              accessibilityLabel={tr(
+                "拖动调整 Wiki 目录栏宽度",
+                "Drag to resize Wiki sidebar width",
+              )}
               style={{
                 width: 10,
                 marginHorizontal: -5,
@@ -2689,7 +2880,7 @@ export function WikiView({
               {compact && (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="返回 Wiki 目录"
+                  accessibilityLabel={tr("返回 Wiki 目录", "Back to Wiki catalog")}
                   onPress={() => setMobileShowDetail(false)}
                   style={{
                     flexDirection: "row",
@@ -2713,7 +2904,7 @@ export function WikiView({
                       color: theme.colors.accent,
                     }}
                   >
-                    返回目录
+                    {tr("返回目录", "Back to Catalog")}
                   </Text>
                 </Pressable>
               )}
@@ -2758,7 +2949,10 @@ export function WikiView({
                           color: theme.colors.accent,
                         }}
                       >
-                        Repo Wiki（供你阅读）和知识卡片（供智能体使用）会基于当前代码库一同生成并持续更新。
+                        {tr(
+                          "Repo Wiki（供你阅读）和知识卡片（供智能体使用）会基于当前代码库一同生成并持续更新。",
+                          "Repo Wiki (for human reading) and knowledge cards (for agents) are generated and updated together from this repository.",
+                        )}
                       </Text>
                     </View>
                   )}
@@ -2809,8 +3003,11 @@ export function WikiView({
                           }}
                         >
                           {isViewingSubSpace
-                            ? `${activeSpaceName} · Wiki 概览`
-                            : "Repo Wiki 概览"}
+                            ? tr(
+                                `${activeSpaceName} · Wiki 概览`,
+                                `${activeSpaceName} · Wiki Overview`,
+                              )
+                            : tr("Repo Wiki 概览", "Repo Wiki Overview")}
                         </Text>
                         {isViewingSubSpace && (
                           <Text
@@ -2893,7 +3090,10 @@ export function WikiView({
                                       color: theme.colors.statusSuccess,
                                     }}
                                   >
-                                    缓存命中 {cacheHitText}
+                                    {tr(
+                                      `缓存命中 ${cacheHitText}`,
+                                      `Cache hit ${cacheHitText}`,
+                                    )}
                                   </Text>
                                 </View>
                               )}
@@ -2955,7 +3155,7 @@ export function WikiView({
                                   color: theme.colors.foregroundMuted,
                                 }}
                               >
-                                语言
+                                {tr("语言", "Language")}
                               </Text>
                               <Text
                                 style={{
@@ -2982,7 +3182,7 @@ export function WikiView({
                                   color: theme.colors.foregroundMuted,
                                 }}
                               >
-                                任务目标
+                                {tr("任务目标", "Target")}
                               </Text>
                               <Text
                                 style={{
@@ -3013,7 +3213,7 @@ export function WikiView({
                                     color: theme.colors.foregroundMuted,
                                   }}
                                 >
-                                  执行模型
+                                  {tr("执行模型", "Model")}
                                 </Text>
                                 <Text
                                   numberOfLines={1}
@@ -3044,7 +3244,7 @@ export function WikiView({
                               <>
                                 <Pressable
                                   accessibilityRole="button"
-                                  accessibilityLabel="暂停生成"
+                                  accessibilityLabel={tr("暂停生成", "Pause generation")}
                                   disabled={cancelMutation.isPending}
                                   onPress={() => cancelMutation.mutate("pause")}
                                   style={{
@@ -3064,12 +3264,12 @@ export function WikiView({
                                       color: theme.colors.accentForeground,
                                     }}
                                   >
-                                    暂停
+                                    {tr("暂停", "Pause")}
                                   </Text>
                                 </Pressable>
                                 <Pressable
                                   accessibilityRole="button"
-                                  accessibilityLabel="取消生成"
+                                  accessibilityLabel={tr("取消生成", "Cancel generation")}
                                   disabled={cancelMutation.isPending}
                                   onPress={() => cancelMutation.mutate("cancel")}
                                   style={{
@@ -3091,7 +3291,7 @@ export function WikiView({
                                       color: theme.colors.foreground,
                                     }}
                                   >
-                                    取消
+                                    {tr("取消", "Cancel")}
                                   </Text>
                                 </Pressable>
                               </>
@@ -3099,7 +3299,7 @@ export function WikiView({
                               <>
                                 <Pressable
                                   accessibilityRole="button"
-                                  accessibilityLabel="继续生成"
+                                  accessibilityLabel={tr("继续生成", "Resume generation")}
                                   disabled={actionMutation.isPending}
                                   onPress={() =>
                                     actionMutation.mutate({
@@ -3124,12 +3324,15 @@ export function WikiView({
                                       color: theme.colors.accentForeground,
                                     }}
                                   >
-                                    继续生成
+                                    {tr("继续生成", "Resume")}
                                   </Text>
                                 </Pressable>
                                 <Pressable
                                   accessibilityRole="button"
-                                  accessibilityLabel="重新生成全部 Repo Wiki"
+                                  accessibilityLabel={tr(
+                                    "重新生成全部 Repo Wiki",
+                                    "Regenerate all Repo Wiki",
+                                  )}
                                   disabled={actionMutation.isPending}
                                   onPress={() =>
                                     actionMutation.mutate({
@@ -3164,12 +3367,12 @@ export function WikiView({
                                       color: theme.colors.foreground,
                                     }}
                                   >
-                                    重新生成
+                                    {tr("重新生成", "Regenerate")}
                                   </Text>
                                 </Pressable>
                                 <Pressable
                                   accessibilityRole="button"
-                                  accessibilityLabel="查看运行日志"
+                                  accessibilityLabel={tr("查看运行日志", "View Run Logs")}
                                   onPress={() => setLogsModalOpen(true)}
                                   style={{
                                     flex: 1,
@@ -3189,7 +3392,7 @@ export function WikiView({
                                       color: theme.colors.foreground,
                                     }}
                                   >
-                                    查看日志
+                                    {tr("查看日志", "View Logs")}
                                   </Text>
                                 </Pressable>
                               </>
@@ -3199,7 +3402,7 @@ export function WikiView({
                           {isGenerating && (
                             <Pressable
                               accessibilityRole="button"
-                              accessibilityLabel="查看实时运行日志"
+                              accessibilityLabel={tr("查看实时运行日志", "View live run logs")}
                               onPress={() => setLogsModalOpen(true)}
                               style={{ paddingVertical: 4 }}
                             >
@@ -3209,7 +3412,7 @@ export function WikiView({
                                   color: theme.colors.foregroundMuted,
                                 }}
                               >
-                                查看实时运行日志 →
+                                {tr("查看实时运行日志 →", "View live run logs →")}
                               </Text>
                             </Pressable>
                           )}
@@ -3244,7 +3447,7 @@ export function WikiView({
                             color: theme.colors.foregroundMuted,
                           }}
                         >
-                          语言
+                          {tr("语言", "Language")}
                         </Text>
 
                         <View
@@ -3261,7 +3464,7 @@ export function WikiView({
                           {(
                             [
                               { value: "en", label: "English" },
-                              { value: "zh-CN", label: "简体中文" },
+                              { value: "zh-CN", label: tr("简体中文", "Chinese (zh-CN)") },
                             ] as const
                           ).map((opt) => {
                             const active = activeLanguage === opt.value;
@@ -3272,7 +3475,10 @@ export function WikiView({
                               <Pressable
                                 key={opt.value}
                                 accessibilityRole="button"
-                                accessibilityLabel={`切换至 ${opt.label} Wiki`}
+                                accessibilityLabel={tr(
+                                  `切换至 ${opt.label} Wiki`,
+                                  `Switch to ${opt.label} Wiki`,
+                                )}
                                 onPress={() => handleSelectLanguage(opt.value)}
                                 style={{
                                   flexDirection: "row",
@@ -3336,7 +3542,7 @@ export function WikiView({
                             color: theme.colors.foregroundMuted,
                           }}
                         >
-                          生成状态
+                          {tr("生成状态", "Status")}
                         </Text>
                         <View
                           style={{
@@ -3385,7 +3591,7 @@ export function WikiView({
                             color: theme.colors.foregroundMuted,
                           }}
                         >
-                          Wiki 文件
+                          {tr("Wiki 文件", "Wiki Pages")}
                         </Text>
                         <Text
                           style={{
@@ -3393,9 +3599,10 @@ export function WikiView({
                             color: theme.colors.foreground,
                           }}
                         >
-                          {counts.fresh}/{effectiveTotalFiles} 已完成，
-                          {effectiveFailedFiles} 失败
-                          {counts.stale > 0 ? `，${counts.stale} 待更新` : ""}
+                          {tr(
+                            `${counts.fresh}/${effectiveTotalFiles} 已完成，${effectiveFailedFiles} 失败${counts.stale > 0 ? `，${counts.stale} 待更新` : ""}`,
+                            `${counts.fresh}/${effectiveTotalFiles} ready, ${effectiveFailedFiles} failed${counts.stale > 0 ? `, ${counts.stale} stale` : ""}`,
+                          )}
                         </Text>
                       </View>
 
@@ -3414,7 +3621,7 @@ export function WikiView({
                             color: theme.colors.foregroundMuted,
                           }}
                         >
-                          更新时间
+                          {tr("更新时间", "Updated")}
                         </Text>
                         <Text
                           style={{
@@ -3423,8 +3630,9 @@ export function WikiView({
                           }}
                         >
                           {hasEntries
-                            ? formatZhDateTime(overview?.updatedAt) || "已就绪"
-                            : "尚未生成"}
+                            ? formatDateTime(overview?.updatedAt, locale) ||
+                              tr("已就绪", "Ready")
+                            : tr("尚未生成", "Not generated")}
                         </Text>
                       </View>
                     </View>
@@ -3492,7 +3700,10 @@ export function WikiView({
                       {initialized && !rwikiMissing && (
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel="重新生成全部 Repo Wiki"
+                          accessibilityLabel={tr(
+                            "重新生成全部 Repo Wiki",
+                            "Regenerate all Repo Wiki",
+                          )}
                           disabled={
                             isJobRunning ||
                             actionMutation.isPending ||
@@ -3536,7 +3747,7 @@ export function WikiView({
                               color: theme.colors.foreground,
                             }}
                           >
-                            重新生成
+                            {tr("重新生成", "Regenerate")}
                           </Text>
                         </Pressable>
                       )}
@@ -3545,7 +3756,7 @@ export function WikiView({
                     {/* "更多操作 ▾" Collapsible Drawer (Qoder Screen 3) */}
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel="更多操作"
+                      accessibilityLabel={tr("更多操作", "More Actions")}
                       onPress={() => setMoreActionsOpen((v) => !v)}
                       style={{
                         width: "100%",
@@ -3568,7 +3779,7 @@ export function WikiView({
                           color: theme.colors.foreground,
                         }}
                       >
-                        更多操作
+                        {tr("更多操作", "More Actions")}
                       </Text>
                       <Icon
                         name={moreActionsOpen ? "ChevronUp" : "ChevronDown"}
@@ -3592,7 +3803,7 @@ export function WikiView({
                         {/* 导出配置与执行 (修复旧版 .rwiki/export，支持按模块分发导出) */}
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel="导出配置与执行"
+                          accessibilityLabel={tr("导出配置与执行", "Export Settings & Run")}
                           onPress={() => setExportModalOpen(true)}
                           style={{
                             flexDirection: "row",
@@ -3608,7 +3819,7 @@ export function WikiView({
                               color: theme.colors.foreground,
                             }}
                           >
-                            导出配置与执行
+                            {tr("导出配置与执行", "Export Settings & Run")}
                           </Text>
                           <Text
                             numberOfLines={1}
@@ -3619,7 +3830,10 @@ export function WikiView({
                             }}
                           >
                             {savedModuleRuleCount > 0
-                              ? `${savedExportDefaultDir} · ${savedModuleRuleCount} 个模块规则`
+                              ? tr(
+                                  `${savedExportDefaultDir} · ${savedModuleRuleCount} 个模块规则`,
+                                  `${savedExportDefaultDir} · ${savedModuleRuleCount} module rules`,
+                                )
                               : savedExportDefaultDir}
                           </Text>
                         </Pressable>
@@ -3627,7 +3841,7 @@ export function WikiView({
                         {/* 重新全量生成 */}
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel="重新全量生成"
+                          accessibilityLabel={tr("重新全量生成", "Full Regeneration")}
                           disabled={!initialized || isJobRunning}
                           onPress={() =>
                             actionMutation.mutate({
@@ -3650,7 +3864,7 @@ export function WikiView({
                               color: theme.colors.foreground,
                             }}
                           >
-                            重新全量生成
+                            {tr("重新全量生成", "Full Regeneration")}
                           </Text>
                           <Text
                             style={{
@@ -3665,7 +3879,7 @@ export function WikiView({
                         {/* 校验知识库 */}
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel="校验知识库"
+                          accessibilityLabel={tr("校验知识库", "Verify Knowledge Base")}
                           disabled={!initialized || verifyMutation.isPending}
                           onPress={() => verifyMutation.mutate()}
                           style={{
@@ -3686,8 +3900,8 @@ export function WikiView({
                             }}
                           >
                             {verifyMutation.isPending
-                              ? "校验中..."
-                              : "校验知识库"}
+                              ? tr("校验中...", "Verifying...")
+                              : tr("校验知识库", "Verify Knowledge Base")}
                           </Text>
                           <Text
                             style={{
@@ -3724,7 +3938,7 @@ export function WikiView({
                                 color: theme.colors.foreground,
                               }}
                             >
-                              自动更新
+                              {tr("自动更新", "Auto-Update")}
                             </Text>
                             <Text
                               style={{
@@ -3733,20 +3947,37 @@ export function WikiView({
                               }}
                             >
                               {isSecondaryLanguage
-                                ? "开启后将在主仓库安装 Git Hooks（当前查看的是第二语言）"
+                                ? tr(
+                                    "开启后将在主仓库安装 Git Hooks（当前查看的是第二语言）",
+                                    "Installs Git hooks in the primary repository (currently viewing secondary language)",
+                                  )
                                 : initialized
-                                  ? `Git 提交后自动触发 rwiki hooks${hooksEnabled ? `（${overview?.hooksMode}）` : ""}`
-                                  : "开启时将自动初始化 .rwiki 并安装 Git Hooks"}
+                                  ? tr(
+                                      `Git 提交后自动触发 rwiki hooks${hooksEnabled ? `（${overview?.hooksMode}）` : ""}`,
+                                      `Trigger rwiki hooks after Git commits${hooksEnabled ? ` (${overview?.hooksMode})` : ""}`,
+                                    )
+                                  : tr(
+                                      "开启时将自动初始化 .rwiki 并安装 Git Hooks",
+                                      "Initializes .rwiki and installs Git hooks when enabled",
+                                    )}
                             </Text>
                           </View>
                           <PillToggle
                             value={hooksEnabled}
                             disabled={hooksMutation.isPending}
                             theme={theme}
-                            accessibilityLabel="切换自动更新 Git Hooks"
+                            accessibilityLabel={tr(
+                              "切换自动更新 Git Hooks",
+                              "Toggle Auto-Update Git Hooks",
+                            )}
                             onPress={() => {
                               if (rwikiMissing) {
-                                toast.error("请先点击「一键安装 rwiki」后再开启自动更新");
+                                toast.error(
+                                  tr(
+                                    "请先点击「一键安装 rwiki」后再开启自动更新",
+                                    'Please install "rwiki" before enabling Auto-Update',
+                                  ),
+                                );
                                 return;
                               }
                               hooksMutation.mutate(!hooksEnabled);
@@ -3771,7 +4002,7 @@ export function WikiView({
                                 color: theme.colors.foreground,
                               }}
                             >
-                              智能体引用
+                              {tr("智能体引用", "Agent Citation")}
                             </Text>
                             <Text
                               style={{
@@ -3779,14 +4010,20 @@ export function WikiView({
                                 color: theme.colors.foregroundMuted,
                               }}
                             >
-                              打开会话时自动引导 Agent 优先读取 .rwiki 知识库
+                              {tr(
+                                "打开会话时自动引导 Agent 优先读取 .rwiki 知识库",
+                                "Guide agents to consult .rwiki knowledge base on session start",
+                              )}
                             </Text>
                           </View>
                           <PillToggle
                             value={agentCitationEnabled}
                             disabled={settingsState.status !== "ready"}
                             theme={theme}
-                            accessibilityLabel="切换智能体引用"
+                            accessibilityLabel={tr(
+                              "切换智能体引用",
+                              "Toggle Agent Citation",
+                            )}
                             onPress={() => void handleToggleAgentCitation()}
                           />
                         </View>
@@ -3802,7 +4039,7 @@ export function WikiView({
                         {/* 查看运行日志 & Provider 设置 */}
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel="查看运行日志"
+                          accessibilityLabel={tr("查看运行日志", "View Run Logs")}
                           onPress={() => setLogsModalOpen(true)}
                           style={{
                             flexDirection: "row",
@@ -3817,7 +4054,7 @@ export function WikiView({
                               color: theme.colors.foreground,
                             }}
                           >
-                            查看运行日志
+                            {tr("查看运行日志", "View Run Logs")}
                           </Text>
                           <Icon
                             name="Terminal"
@@ -3828,7 +4065,7 @@ export function WikiView({
 
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel="Provider 设置"
+                          accessibilityLabel={tr("Provider 设置", "Provider Settings")}
                           onPress={onOpenSettings}
                           style={{
                             flexDirection: "row",
@@ -3843,7 +4080,7 @@ export function WikiView({
                               color: theme.colors.foreground,
                             }}
                           >
-                            Provider 设置
+                            {tr("Provider 设置", "Provider Settings")}
                           </Text>
                           <Icon
                             name="Settings"
@@ -3869,7 +4106,10 @@ export function WikiView({
                       color: theme.colors.statusDanger,
                     }}
                   >
-                    无法读取条目：{selectedEntryId}
+                    {tr(
+                      `无法读取条目：${selectedEntryId}`,
+                      `Unable to read entry: ${selectedEntryId}`,
+                    )}
                   </Text>
                   <Text
                     style={{
@@ -3901,7 +4141,7 @@ export function WikiView({
 
       {/* Logs Modal */}
       <Modal
-        title="Repo Wiki 运行日志"
+        title={tr("Repo Wiki 运行日志", "Repo Wiki Run Logs")}
         open={logsModalOpen}
         onOpenChange={setLogsModalOpen}
       >
@@ -3925,7 +4165,10 @@ export function WikiView({
                     color: theme.colors.foreground,
                   }}
                 >
-                  最近任务：rwiki {activeJob.action}（{activeJob.status}）
+                  {tr(
+                    `最近任务：rwiki ${activeJob.action}（${activeJob.status}）`,
+                    `Latest Job: rwiki ${activeJob.action} (${activeJob.status})`,
+                  )}
                 </Text>
                 <Text
                   style={{
@@ -3957,7 +4200,7 @@ export function WikiView({
                   color: theme.colors.foreground,
                 }}
               >
-                历史运行记录（.rwiki/runs）
+                {tr("历史运行记录（.rwiki/runs）", "Run History (.rwiki/runs)")}
               </Text>
               {(overview?.runs.length ?? 0) === 0 ? (
                 <Text
@@ -3966,7 +4209,7 @@ export function WikiView({
                     color: theme.colors.foregroundMuted,
                   }}
                 >
-                  暂无历史运行记录
+                  {tr("暂无历史运行记录", "No historical runs yet")}
                 </Text>
               ) : (
                 overview!.runs.map((run) => (
@@ -4002,7 +4245,9 @@ export function WikiView({
                       >
                         {run.executor || "-"}
                         {run.model ? ` / ${run.model}` : ""} ·{" "}
-                        {formatZhDateTime(run.startedAt) || run.startedAt || ""}
+                        {formatDateTime(run.startedAt, locale) ||
+                          run.startedAt ||
+                          ""}
                       </Text>
                     </View>
                     <Text
@@ -4033,7 +4278,7 @@ export function WikiView({
                     color: theme.colors.foreground,
                   }}
                 >
-                  最新运行事件日志
+                  {tr("最新运行事件日志", "Latest Run Event Logs")}
                 </Text>
                 <View
                   style={{
@@ -4118,6 +4363,14 @@ export function WikiView({
         initialized={initialized}
         catalogPrefixes={catalogPrefixes}
         compositeSpace={activeCompositeSpace}
+      />
+
+      <InstallRwikiConfirmModal
+        open={installConfirmOpen}
+        onOpenChange={setInstallConfirmOpen}
+        theme={theme}
+        pending={installMutation.isPending}
+        onConfirm={() => installMutation.mutate()}
       />
     </View>
   );

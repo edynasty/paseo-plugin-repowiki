@@ -20,6 +20,7 @@ import {
   wikiProjectsSummaryRpc,
   wikiRegistryGetRpc,
 } from "../shared/rpc";
+import { useUiLocale } from "./i18n";
 
 function normalizeRootKey(p: string): string {
   const t = p.trim();
@@ -191,6 +192,7 @@ function SidebarProjectGroup({
   projectSpaces: Record<string, ProjectSpacesConfig> | undefined;
   openScreen(input: PluginOpenScreenInput): void;
 }) {
+  const { tr } = useUiLocale();
   const project = useProject(projectRef);
   const workspaces = useWorkspaces({
     where: (ws) => ws.project.key === projectRef.key && !ws.background,
@@ -261,7 +263,7 @@ function SidebarProjectGroup({
         {/* Project-level Wiki icon button */}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`打开 ${project.displayName} 项目 Wiki`}
+          accessibilityLabel={tr(`打开 ${project.displayName} 项目 Wiki`, `Open ${project.displayName} Wiki`)}
           onPress={() => {
             openScreen({
               screenId: "wiki",
@@ -298,7 +300,7 @@ function SidebarProjectGroup({
             >
               {(summary?.generatingTotal ?? 0) > 0
                 ? `${summary?.generatingCompleted ?? 0}/${summary?.generatingTotal}`
-                : "生成中"}
+                : tr("生成中", "Generating")}
             </Text>
           ) : (
             initialized && (
@@ -367,6 +369,7 @@ export function createProjectsWikiSidebarView(
     dismiss,
     theme,
   }: PluginSidebarViewProps) {
+    const { tr } = useUiLocale();
     const projectRefs = useProjects({ orderBy: "displayName" });
     const [knownRoots, setKnownRoots] = useState<string[]>([]);
     const fetchSummaries = useRpc(wikiProjectsSummaryRpc);
@@ -435,7 +438,7 @@ export function createProjectsWikiSidebarView(
           {projectRefs.length === 0 && customProjects.length === 0 ? (
             <View style={{ padding: 16, gap: 6 }}>
               <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
-                暂无项目
+                {tr("暂无项目", "No projects yet")}
               </Text>
             </View>
           ) : (
@@ -465,7 +468,7 @@ export function createProjectsWikiSidebarView(
                       color: theme.colors.foregroundMuted,
                     }}
                   >
-                    自定义 Wiki 项目
+                    {tr("自定义 Wiki 项目", "Custom Wiki Projects")}
                   </Text>
                   {customProjects.map((cp) => {
                     const spaces = getSpacesForRoot(
@@ -493,7 +496,7 @@ export function createProjectsWikiSidebarView(
                       <Pressable
                         key={cp.id}
                         accessibilityRole="button"
-                        accessibilityLabel={`打开 ${cp.name} 项目 Wiki`}
+                        accessibilityLabel={tr(`打开 ${cp.name} 项目 Wiki`, `Open ${cp.name} Wiki`)}
                         onPress={() => {
                           openScreen({
                             screenId: "wiki",
@@ -568,7 +571,7 @@ export function createProjectsWikiSidebarView(
                             >
                               {(summary?.generatingTotal ?? 0) > 0
                                 ? `${summary?.generatingCompleted ?? 0}/${summary?.generatingTotal}`
-                                : "生成中"}
+                                : tr("生成中", "Generating")}
                             </Text>
                           ) : (
                             initialized && (
@@ -612,7 +615,7 @@ export function createProjectsWikiSidebarView(
         >
           <Icon name="Settings" size={13} color={theme.colors.foregroundMuted} />
           <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-            Wiki Provider 设置
+            {tr("Wiki Provider 设置", "Wiki Provider Settings")}
           </Text>
         </Pressable>
       </View>

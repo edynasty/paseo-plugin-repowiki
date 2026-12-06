@@ -222,8 +222,53 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
   return out;
 }
 
-function isValidEnvName(name: string): boolean {
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+const DENIED_API_KEY_ENV_PREFIXES = [
+  "LD_",
+  "DYLD_",
+  "GIT_",
+  "NODE_",
+  "NPM_",
+  "RWIKI_PLUGIN_",
+];
+
+const DENIED_API_KEY_ENV_EXACT = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "ENV",
+  "BASH_ENV",
+  "IFS",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "PWD",
+  "OLDPWD",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "LOCALAPPDATA",
+  "APPDATA",
+  "USERPROFILE",
+  "COMSPEC",
+  "PATHEXT",
+]);
+
+export function isValidEnvName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) return false;
+  const upper = trimmed.toUpperCase();
+  if (DENIED_API_KEY_ENV_EXACT.has(upper)) return false;
+  for (const prefix of DENIED_API_KEY_ENV_PREFIXES) {
+    if (upper.startsWith(prefix)) return false;
+  }
+  return true;
 }
 
 function sanitizeProfileName(raw: string): string {
@@ -434,14 +479,50 @@ async function syncSettingsToRwikiConfigInternal(
       message: err instanceof Error ? err.message : String(err),
     };
   }
-  let previousContent: string | null = null;
+  const configDir = path.dirname(configPath);
   try {
-    previousContent = await fs.readFile(configPath, "utf8");
-  } catch {
-    previousContent = null;
+    const dirStat = await fs.lstat(configDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return {
+        ok: false,
+        configPath,
+        message: `Refusing to write rwiki config through symlinked or non-directory parent: ${configDir}`,
+      };
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      return {
+        ok: false,
+        configPath,
+        message: `Cannot inspect rwiki config directory: ${configDir}`,
+      };
+    }
   }
 
-  await fs.mkdir(path.dirname(configPath), { recursive: true });
+  let previousContent: string | null = null;
+  try {
+    const cfgStat = await fs.lstat(configPath);
+    if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
+      return {
+        ok: false,
+        configPath,
+        message: `Refusing to overwrite symlinked or non-regular rwiki config: ${configPath}`,
+      };
+    }
+    previousContent = await fs.readFile(configPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      previousContent = null;
+    } else {
+      return {
+        ok: false,
+        configPath,
+        message: `Cannot inspect rwiki config file: ${configPath}`,
+      };
+    }
+  }
+
+  await fs.mkdir(configDir, { recursive: true });
   const tmpPath = `${configPath}.paseo-tmp-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
   await fs.writeFile(tmpPath, yamlText, { encoding: "utf8", mode: 0o600 });
   await fs.rename(tmpPath, configPath);
@@ -454,10 +535,12 @@ async function syncSettingsToRwikiConfigInternal(
   if (check.exitCode !== 0) {
     try {
       if (previousContent !== null) {
-        await fs.writeFile(configPath, previousContent, {
+        const rbTmp = `${configPath}.paseo-rb-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
+        await fs.writeFile(rbTmp, previousContent, {
           encoding: "utf8",
           mode: 0o600,
         });
+        await fs.rename(rbTmp, configPath);
       } else {
         await fs.unlink(configPath);
       }
@@ -645,20 +728,63 @@ export class WikiJobManager {
         !input.only?.trim()
       ) {
         const rwikiDir = path.join(workRoot, ".rwiki");
+        let rwikiExists = false;
         try {
-          const stat = await fs.stat(rwikiDir);
-          if (stat.isDirectory()) {
-            const knowledgeDir = path.join(rwikiDir, "knowledge");
-            await fs.rm(knowledgeDir, { recursive: true, force: true });
-            await fs.mkdir(knowledgeDir, { recursive: true });
-            await fs.writeFile(path.join(knowledgeDir, ".gitkeep"), "", "utf8");
-            await fs.rm(path.join(rwikiDir, ".txn"), {
-              recursive: true,
-              force: true,
-            });
+          const stat = await fs.lstat(rwikiDir);
+          if (stat.isSymbolicLink() || !stat.isDirectory()) {
+            throw new Error(
+              `Refusing to regenerate: .rwiki is a symbolic link or not a directory (${rwikiDir})`,
+            );
           }
-        } catch {
-          // If .rwiki doesn't exist yet, let rwiki handle it normally.
+          rwikiExists = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw err;
+          }
+        }
+
+        if (rwikiExists) {
+          const realWorkRoot = await fs.realpath(workRoot);
+          const realRwikiDir = await fs.realpath(rwikiDir);
+          const relRwiki = path.relative(realWorkRoot, realRwikiDir);
+          if (!relRwiki || relRwiki.startsWith("..") || path.isAbsolute(relRwiki)) {
+            throw new Error(
+              `Refusing to regenerate: .rwiki resolves outside workspace (${realRwikiDir})`,
+            );
+          }
+
+          const knowledgeDir = path.join(realRwikiDir, "knowledge");
+          try {
+            const kStat = await fs.lstat(knowledgeDir);
+            if (kStat.isSymbolicLink()) {
+              throw new Error(
+                `Refusing to regenerate: .rwiki/knowledge is a symbolic link (${knowledgeDir})`,
+              );
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+              throw err;
+            }
+          }
+
+          const txnDir = path.join(realRwikiDir, ".txn");
+          try {
+            const tStat = await fs.lstat(txnDir);
+            if (tStat.isSymbolicLink()) {
+              throw new Error(
+                `Refusing to regenerate: .rwiki/.txn is a symbolic link (${txnDir})`,
+              );
+            }
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+              throw err;
+            }
+          }
+
+          await fs.rm(knowledgeDir, { recursive: true, force: true });
+          await fs.mkdir(knowledgeDir, { recursive: true });
+          await fs.writeFile(path.join(knowledgeDir, ".gitkeep"), "", "utf8");
+          await fs.rm(txnDir, { recursive: true, force: true });
         }
       }
 
@@ -813,14 +939,15 @@ export class WikiJobManager {
     child.stderr.on("data", appendOutput);
 
     child.on("error", (err) => {
-      appendOutput(`\n[process error] ${err.message}\n`);
+      const safeMsg = redactSecrets(err.message, record.redactions);
+      appendOutput(`\n[process error] ${safeMsg}\n`);
       if (record.snapshot.status === "running") {
         record.snapshot = {
           ...record.snapshot,
           status: "failed",
           finishedAt: new Date().toISOString(),
           exitCode: 1,
-          summary: err.message,
+          summary: safeMsg,
         };
       }
       record.child = null;
@@ -1041,6 +1168,12 @@ export function verifyArchiveSha256(
   return { ok: true, sha256: actualHash };
 }
 
+const RELEASE_TAG_RE = /^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+
+export function isValidReleaseTag(tag: string): boolean {
+  return RELEASE_TAG_RE.test(tag);
+}
+
 async function resolveLatestReleaseTag(): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
@@ -1057,7 +1190,10 @@ async function resolveLatestReleaseTag(): Promise<string> {
     const loc = resp.headers.get("location") ?? resp.url ?? "";
     const match = loc.match(/\/releases\/tag\/([^/?#]+)/);
     if (match?.[1]) {
-      return decodeURIComponent(match[1]);
+      const decoded = decodeURIComponent(match[1]);
+      if (isValidReleaseTag(decoded)) {
+        return decoded;
+      }
     }
     return FALLBACK_RWIKI_RELEASE_TAG;
   } catch {
@@ -1084,6 +1220,9 @@ async function installFromGithubRelease(): Promise<{
   }
 
   const tag = await resolveLatestReleaseTag();
+  if (!isValidReleaseTag(tag)) {
+    throw new Error(`无效的 Release 标签: ${tag}`);
+  }
   const ver = tag.replace(/^v/, "");
   const assetName = `rwiki_${ver}${target.suffix}`;
   const baseDownload = `https://github.com/edynasty/RepoWiki/releases/download/${encodeURIComponent(tag)}`;
@@ -1092,7 +1231,10 @@ async function installFromGithubRelease(): Promise<{
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "rwiki-install-"));
   try {
-    const archivePath = path.join(tmpDir, assetName);
+    const archivePath = path.resolve(tmpDir, assetName);
+    if (path.dirname(archivePath) !== path.resolve(tmpDir)) {
+      throw new Error(`非法的安装包文件名: ${assetName}`);
+    }
     const dlResp = await fetchWithTimeout(
       assetUrl,
       { "User-Agent": "paseo-plugin-repowiki" },
@@ -1129,9 +1271,15 @@ async function installFromGithubRelease(): Promise<{
         [
           "-NoProfile",
           "-Command",
-          `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+          "Expand-Archive -LiteralPath $env:RWIKI_ZIP -DestinationPath $env:RWIKI_DST -Force",
         ],
-        { env: buildAugmentedEnv(), timeout: 30_000 },
+        {
+          env: buildAugmentedEnv({
+            RWIKI_ZIP: archivePath,
+            RWIKI_DST: extractDir,
+          }),
+          timeout: 30_000,
+        },
       );
     } else {
       await execCommand("tar", ["-xzf", archivePath, "-C", extractDir], {
@@ -1145,12 +1293,26 @@ async function installFromGithubRelease(): Promise<{
     if (!extractedBin) {
       throw new Error(`解压后未找到 ${binName}`);
     }
+    const binStat = await fs.lstat(extractedBin);
+    if (binStat.isSymbolicLink() || !binStat.isFile()) {
+      throw new Error(`解压出的 ${binName} 不是普通文件或为符号链接，已拒绝安装`);
+    }
+    const realExtractDir = await fs.realpath(extractDir);
+    const realExtractedBin = await fs.realpath(extractedBin);
+    const relBin = path.relative(realExtractDir, realExtractedBin);
+    if (!relBin || relBin.startsWith("..") || path.isAbsolute(relBin)) {
+      throw new Error(`解压出的 ${binName} 解析到解压目录之外，已拒绝安装`);
+    }
 
     const installDir = getDefaultInstallDir();
     await fs.mkdir(installDir, { recursive: true });
+    const installDirStat = await fs.lstat(installDir);
+    if (installDirStat.isSymbolicLink() || !installDirStat.isDirectory()) {
+      throw new Error(`安装目录不是有效目录或为符号链接: ${installDir}`);
+    }
     const finalPath = path.join(installDir, binName);
     const stagingPath = path.join(installDir, `.${binName}.tmp-${process.pid}-${Date.now()}`);
-    await fs.copyFile(extractedBin, stagingPath);
+    await fs.copyFile(realExtractedBin, stagingPath);
     if (!isWindows()) {
       await fs.chmod(stagingPath, 0o755);
     }

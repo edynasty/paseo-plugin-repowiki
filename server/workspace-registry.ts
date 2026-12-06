@@ -62,6 +62,69 @@ export function getCompositeMirrorsBaseDir(): string {
   return path.join(getPluginDataDir(), "composite-wikis");
 }
 
+export function getLangWikisBaseDir(): string {
+  return path.join(getPluginDataDir(), "lang-wikis");
+}
+
+export function isInsideDir(baseDir: string, candidatePath: string): boolean {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(candidatePath));
+  return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * Verifies `candidatePath` is strictly inside `baseDir` and that no existing path
+ * segment between `baseDir` and `candidatePath` (inclusive) is a symbolic link.
+ */
+export async function assertConfinedNoSymlinkPath(
+  baseDir: string,
+  candidatePath: string,
+  label = "Path",
+): Promise<{ canonicalBase: string; resolvedTarget: string }> {
+  const canonicalBase = await canonicalizeDir(baseDir);
+  const rawExpanded = candidatePath.trim().replace(/^~(?=$|[\\/])/, os.homedir());
+  if (!rawExpanded) {
+    throw new Error(`${label} cannot be empty`);
+  }
+  const resolvedCandidate = path.resolve(rawExpanded);
+
+  let rel = path.relative(canonicalBase, resolvedCandidate);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    const rawBase = path.resolve(baseDir);
+    const relFromRaw = path.relative(rawBase, resolvedCandidate);
+    if (!relFromRaw || relFromRaw.startsWith("..") || path.isAbsolute(relFromRaw)) {
+      throw new Error(`${label} escapes allowed directory: ${candidatePath}`);
+    }
+    rel = relFromRaw;
+  }
+
+  const segments = rel.split(path.sep).filter(Boolean);
+  if (segments.length === 0) {
+    throw new Error(`${label} cannot target the base directory itself: ${candidatePath}`);
+  }
+
+  let cur = canonicalBase;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    try {
+      const st = await fs.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`${label} contains a symbolic link: ${cur}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+  }
+
+  const resolvedTarget = path.join(canonicalBase, ...segments);
+  if (!isInsideDir(canonicalBase, resolvedTarget)) {
+    throw new Error(`${label} escapes allowed directory: ${candidatePath}`);
+  }
+  return { canonicalBase, resolvedTarget };
+}
+
 export async function canonicalizeDir(rawPath: string): Promise<string> {
   const expanded = rawPath.trim().replace(/^~(?=$|[\\/])/, os.homedir());
   const resolved = path.resolve(expanded);
@@ -91,15 +154,39 @@ export function stablePathId(canonicalPath: string): string {
   return crypto.createHash("sha256").update(canonicalPath).digest("hex").slice(0, 12);
 }
 
+const RESERVED_MODULE_SEGMENTS = new Set([
+  ".",
+  "..",
+  ".rwiki",
+  ".git",
+  ".repowiki",
+]);
+
 export function sanitizeModuleName(raw: string, fallback = "module"): string {
-  const cleaned = raw
+  const normalized = raw.trim().replace(/\\/g, "/");
+  const safeParts: string[] = [];
+  for (const part of normalized.split("/")) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed === "." || trimmed === "..") continue;
+    const cleaned = trimmed.replace(/[^A-Za-z0-9._-]/g, "-");
+    if (!cleaned || /^\.+$/.test(cleaned)) continue;
+    if (RESERVED_MODULE_SEGMENTS.has(cleaned.toLowerCase())) continue;
+    safeParts.push(cleaned);
+  }
+  if (safeParts.length > 0) {
+    return safeParts.join("/");
+  }
+  const cleanedFallback = fallback
     .trim()
-    .replace(/\\/g, "/")
-    .replace(/^\/+|\/+$/g, "")
-    .replace(/[^A-Za-z0-9._/-]/g, "-")
-    .replace(/\/+/g, "/")
-    .replace(/(^|\/)\.\.?(\/|$)/g, "$1_$2");
-  return cleaned || fallback;
+    .replace(/[^A-Za-z0-9._-]/g, "-")
+    .replace(/^\.+$/, "");
+  if (
+    cleanedFallback &&
+    !RESERVED_MODULE_SEGMENTS.has(cleanedFallback.toLowerCase())
+  ) {
+    return cleanedFallback;
+  }
+  return "module";
 }
 
 export async function isExistingDirectory(dirPath: string): Promise<boolean> {
@@ -134,13 +221,16 @@ export async function detectGitRepoInfo(
     let branch = "";
     if (headPath) {
       try {
-        const head = (await fs.readFile(headPath, "utf8")).trim();
-        if (head.startsWith("ref: refs/heads/")) {
-          branch = head.slice("ref: refs/heads/".length);
-        } else if (head.startsWith("ref:")) {
-          branch = head.slice(4).trim();
-        } else if (head) {
-          branch = head.slice(0, 8);
+        const headStat = await fs.lstat(headPath);
+        if (headStat.isFile()) {
+          const head = (await fs.readFile(headPath, "utf8")).trim();
+          if (head.startsWith("ref: refs/heads/")) {
+            branch = head.slice("ref: refs/heads/".length);
+          } else if (head.startsWith("ref:")) {
+            branch = head.slice(4).trim();
+          } else if (head) {
+            branch = head.slice(0, 8);
+          }
         }
       } catch {
         // non-fatal
@@ -203,6 +293,148 @@ async function withRegistryLock<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function sanitizeCustomProjects(raw: unknown): CustomProjectEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomProjectEntry[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    if (
+      typeof item.id !== "string" ||
+      typeof item.name !== "string" ||
+      typeof item.rootPath !== "string" ||
+      !item.id.trim() ||
+      !item.rootPath.trim()
+    ) {
+      continue;
+    }
+    out.push({
+      id: item.id,
+      name: item.name || path.basename(item.rootPath) || item.rootPath,
+      rootPath: item.rootPath,
+      addedAt: typeof item.addedAt === "string" ? item.addedAt : "",
+    });
+  }
+  return out;
+}
+
+function sanitizeProjectSpaces(
+  raw: unknown,
+): Record<string, ProjectSpacesConfig> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, ProjectSpacesConfig> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (!key.trim() || !isRecord(val)) continue;
+    const folders: ProjectSpaceFolder[] = [];
+    if (Array.isArray(val.folders)) {
+      for (const f of val.folders) {
+        if (!isRecord(f)) continue;
+        if (typeof f.id !== "string" || typeof f.path !== "string" || !f.path.trim()) {
+          continue;
+        }
+        folders.push({
+          id: f.id,
+          name: typeof f.name === "string" && f.name ? f.name : path.basename(f.path),
+          path: f.path,
+          isGitRepo: Boolean(f.isGitRepo),
+          relativePath: typeof f.relativePath === "string" ? f.relativePath : undefined,
+          addedAt: typeof f.addedAt === "string" ? f.addedAt : "",
+        });
+      }
+    }
+    const composites: CompositeSpace[] = [];
+    if (Array.isArray(val.composites)) {
+      for (const c of val.composites) {
+        if (!isRecord(c)) continue;
+        if (
+          typeof c.id !== "string" ||
+          typeof c.name !== "string" ||
+          typeof c.rootPath !== "string" ||
+          (c.mode !== "shared-parent" && c.mode !== "composite-mirror") ||
+          !Array.isArray(c.members)
+        ) {
+          continue;
+        }
+        const members = c.members
+          .filter(
+            (m): m is Record<string, unknown> =>
+              isRecord(m) &&
+              typeof m.id === "string" &&
+              typeof m.moduleName === "string" &&
+              typeof m.sourcePath === "string" &&
+              Boolean(m.sourcePath.trim()),
+          )
+          .map((m) => ({
+            id: m.id as string,
+            moduleName: sanitizeModuleName(m.moduleName as string),
+            sourcePath: m.sourcePath as string,
+            isGitRepo: Boolean(m.isGitRepo),
+            enabled: m.enabled !== false,
+            exportDir: typeof m.exportDir === "string" ? m.exportDir : undefined,
+          }));
+        composites.push({
+          id: c.id,
+          name: c.name,
+          mode: c.mode,
+          rootPath: c.rootPath,
+          sharedParentRoot:
+            typeof c.sharedParentRoot === "string" ? c.sharedParentRoot : undefined,
+          members,
+          createdAt: typeof c.createdAt === "string" ? c.createdAt : "",
+          updatedAt: typeof c.updatedAt === "string" ? c.updatedAt : "",
+        });
+      }
+    }
+    out[key] = {
+      folders,
+      composites,
+      lastActiveRootPath:
+        typeof val.lastActiveRootPath === "string" ? val.lastActiveRootPath : undefined,
+    };
+  }
+  return out;
+}
+
+function sanitizeExportConfigs(
+  raw: unknown,
+): Record<string, SpaceExportConfig> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, SpaceExportConfig> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (!key.trim() || !isRecord(val)) continue;
+    const moduleExports = Array.isArray(val.moduleExports)
+      ? val.moduleExports
+          .filter(
+            (r): r is Record<string, unknown> =>
+              isRecord(r) &&
+              typeof r.id === "string" &&
+              typeof r.targetDir === "string" &&
+              Boolean(r.targetDir.trim()),
+          )
+          .map((r) => ({
+            id: r.id as string,
+            label: typeof r.label === "string" ? r.label : "",
+            entryPrefix: typeof r.entryPrefix === "string" ? r.entryPrefix : "",
+            targetDir: r.targetDir as string,
+            enabled: Boolean(r.enabled),
+          }))
+      : [];
+    out[key] = {
+      defaultDir:
+        typeof val.defaultDir === "string" && val.defaultDir.trim()
+          ? val.defaultDir.trim()
+          : "docs/wiki",
+      format: val.format === "json" ? "json" : "markdown",
+      splitByLanguage: Boolean(val.splitByLanguage),
+      moduleExports,
+    };
+  }
+  return out;
+}
+
 async function readRegistryUnlocked(): Promise<WorkspaceRegistryData> {
   const filePath = getRegistryFilePath();
   try {
@@ -210,15 +442,9 @@ async function readRegistryUnlocked(): Promise<WorkspaceRegistryData> {
     const parsed = JSON.parse(raw) as Partial<WorkspaceRegistryData>;
     return {
       version: 1,
-      customProjects: Array.isArray(parsed.customProjects) ? parsed.customProjects : [],
-      projectSpaces:
-        parsed.projectSpaces && typeof parsed.projectSpaces === "object"
-          ? parsed.projectSpaces
-          : {},
-      exportConfigs:
-        parsed.exportConfigs && typeof parsed.exportConfigs === "object"
-          ? parsed.exportConfigs
-          : {},
+      customProjects: sanitizeCustomProjects(parsed.customProjects),
+      projectSpaces: sanitizeProjectSpaces(parsed.projectSpaces),
+      exportConfigs: sanitizeExportConfigs(parsed.exportConfigs),
     };
   } catch {
     return emptyRegistry();
@@ -460,6 +686,9 @@ export async function findCompositeByRootPath(
  * Recursively scans one or more root directories for nested `.git` repositories
  * and (optionally) direct non-git subdirectories. Never follows symlinks.
  */
+const MAX_SCAN_VISITED_DIRS = 2000;
+const MAX_SCAN_RESULTS = 500;
+
 export async function scanDirectories(options: {
   paths: string[];
   maxDepth?: number;
@@ -470,8 +699,11 @@ export async function scanDirectories(options: {
   const items: ScannedDirectory[] = [];
   const errors: string[] = [];
   const seenPaths = new Set<string>();
+  let visitedDirs = 0;
+  let limitReached = false;
 
   for (const rawRoot of options.paths) {
+    if (limitReached) break;
     const trimmed = rawRoot.trim();
     if (!trimmed) continue;
     const scanRoot = await canonicalizeDir(trimmed);
@@ -481,7 +713,12 @@ export async function scanDirectories(options: {
     }
 
     const walk = async (dir: string, depth: number): Promise<void> => {
-      if (depth > maxDepth) return;
+      if (depth > maxDepth || limitReached) return;
+      visitedDirs += 1;
+      if (visitedDirs > MAX_SCAN_VISITED_DIRS || items.length >= MAX_SCAN_RESULTS) {
+        limitReached = true;
+        return;
+      }
       let entries;
       try {
         entries = await fs.readdir(dir, { withFileTypes: true });
@@ -490,6 +727,10 @@ export async function scanDirectories(options: {
       }
 
       for (const entry of entries) {
+        if (limitReached || items.length >= MAX_SCAN_RESULTS) {
+          limitReached = true;
+          return;
+        }
         if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
         if (SKIP_SCAN_DIRS.has(entry.name)) continue;
         if (entry.name.startsWith(".") && entry.name !== ".github") continue;

@@ -25,7 +25,9 @@ import {
   wikiProjectsSummaryRpc,
   wikiRegistryGetRpc,
 } from "../shared/rpc";
-import { formatZhDate } from "./format";
+import { formatDate } from "./format";
+import { InstallRwikiConfirmModal } from "./InstallRwikiConfirmModal";
+import { useUiLocale } from "./i18n";
 
 export interface WikiLobbyProps {
   theme: PluginTheme;
@@ -209,6 +211,7 @@ function ProjectCard({
   onPress(): void;
   onRemoveCustom?(): void;
 }) {
+  const { locale, tr } = useUiLocale();
   const total = summary?.counts.total ?? 0;
   const generating = Boolean(summary?.generating);
   const genCompleted = summary?.generatingCompleted ?? 0;
@@ -216,7 +219,7 @@ function ProjectCard({
   const genStage = summary?.generatingStage ?? "";
   const genLangLabel =
     summary?.generatingLanguage === "zh-CN"
-      ? "简体中文"
+      ? tr("简体中文", "Chinese (zh-CN)")
       : summary?.generatingLanguage === "en"
         ? "English"
         : summary?.generatingLanguage || "";
@@ -224,19 +227,19 @@ function ProjectCard({
   const stale = summary?.counts.stale ?? 0;
   const invalid = summary?.counts.invalid ?? 0;
   const needsUpdate = generated && (stale > 0 || invalid > 0);
-  const dateText = formatZhDate(summary?.updatedAt);
+  const dateText = formatDate(summary?.updatedAt, locale);
 
   const badgeLabel = generating
     ? genStage === "catalog_planning"
-      ? "规划目录中"
+      ? tr("规划目录中", "Planning")
       : genTotal > 0
-        ? `生成中 ${genCompleted}/${genTotal}`
-        : "生成中"
+        ? tr(`生成中 ${genCompleted}/${genTotal}`, `Generating ${genCompleted}/${genTotal}`)
+        : tr("生成中", "Generating")
     : !generated
-      ? "未生成"
+      ? tr("未生成", "Not generated")
       : needsUpdate
-        ? "待更新"
-        : "已生成";
+        ? tr("待更新", "Needs update")
+        : tr("已生成", "Generated");
   const badgeColor = generating
     ? theme.colors.accent
     : !generated
@@ -254,7 +257,7 @@ function ProjectCard({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`打开 ${project.displayName} Repo Wiki`}
+      accessibilityLabel={tr(`打开 ${project.displayName} Repo Wiki`, `Open ${project.displayName} Repo Wiki`)}
       onPress={onPress}
       style={{
         width: isList ? "100%" : "31.5%",
@@ -346,13 +349,13 @@ function ProjectCard({
                       color: theme.colors.foregroundMuted,
                     }}
                   >
-                    自定义
+                    {tr("自定义", "Custom")}
                   </Text>
                 </View>
                 {onRemoveCustom && (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`从大厅移除 ${project.displayName}`}
+                    accessibilityLabel={tr(`从大厅移除 ${project.displayName}`, `Remove ${project.displayName} from lobby`)}
                     onPress={(e) => {
                       e.stopPropagation?.();
                       onRemoveCustom();
@@ -416,7 +419,7 @@ function ProjectCard({
                         {summary.plan.missing +
                           summary.plan.stale +
                           summary.plan.drifted}{" "}
-                        待同步
+                        {tr("待同步", "to sync")}
                       </Text>
                     </View>
                   )}
@@ -429,7 +432,7 @@ function ProjectCard({
                   color: theme.colors.foregroundMuted,
                 }}
               >
-                点击初始化或扫描子目录 Wiki
+                {tr("点击初始化或扫描子目录 Wiki", "Click to initialize or scan sub-repos")}
               </Text>
             )}
             {(subSpaceCount > 0 || compositeCount > 0) && (
@@ -457,7 +460,10 @@ function ProjectCard({
                     color: theme.colors.foregroundMuted,
                   }}
                 >
-                  含 {Math.max(subSpaceCount, compositeCount)} 个子空间
+                  {tr(
+                    `含 ${Math.max(subSpaceCount, compositeCount)} 个子空间`,
+                    `${Math.max(subSpaceCount, compositeCount)} sub-spaces`,
+                  )}
                 </Text>
               </View>
             )}
@@ -513,13 +519,13 @@ function ProjectCard({
         >
           {generating
             ? genLangLabel
-              ? `${genLangLabel} · 正在生成`
-              : "正在生成中..."
+              ? tr(`${genLangLabel} · 正在生成`, `${genLangLabel} · Generating`)
+              : tr("正在生成中...", "Generating...")
             : dateText
-              ? `更新于 ${dateText}`
+              ? tr(`更新于 ${dateText}`, `Updated ${dateText}`)
               : initialized
-                ? "已就绪"
-                : "未初始化"}
+                ? tr("已就绪", "Ready")
+                : tr("未初始化", "Not initialized")}
         </Text>
       </View>
     </Pressable>
@@ -533,6 +539,7 @@ export function WikiLobby({
   onSelectProject,
   onOpenSettings,
 }: WikiLobbyProps) {
+  const { tr } = useUiLocale();
   const toast = useToast();
   const queryClient = useQueryClient();
   const projectRefs = useProjects({ hosts: [hostId], orderBy: "displayName" });
@@ -548,6 +555,7 @@ export function WikiLobby({
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
   const [customPathsInput, setCustomPathsInput] = useState("");
   const [customNameInput, setCustomNameInput] = useState("");
 
@@ -629,9 +637,13 @@ export function WikiLobby({
     },
     onSuccess: async (res) => {
       if (res.ok && res.added.length > 0) {
-        toast.show(`已添加 ${res.added.length} 个项目到大厅`, {
-          variant: "success",
-        });
+        toast.show(
+          tr(
+            `已添加 ${res.added.length} 个项目到大厅`,
+            `Added ${res.added.length} project(s) to lobby`,
+          ),
+          { variant: "success" },
+        );
         setCustomPathsInput("");
         setCustomNameInput("");
         setAddProjectOpen(false);
@@ -643,7 +655,9 @@ export function WikiLobby({
         });
       } else {
         toast.error(
-          res.errors.length > 0 ? res.errors.join("；") : "添加项目目录失败",
+          res.errors.length > 0
+            ? res.errors.join(tr("；", "; "))
+            : tr("添加项目目录失败", "Failed to add project directory"),
         );
       }
     },
@@ -656,9 +670,13 @@ export function WikiLobby({
     mutationFn: (id: string) => removeCustomProject({ id }),
     onSuccess: async (res) => {
       if (res.ok) {
-        toast.show("已从大厅移除自定义项目（本地文件不受影响）", {
-          variant: "success",
-        });
+        toast.show(
+          tr(
+            "已从大厅移除自定义项目（本地文件不受影响）",
+            "Removed custom project from lobby (local files untouched)",
+          ),
+          { variant: "success" },
+        );
         await queryClient.invalidateQueries({
           queryKey: ["repowiki", "registry"],
         });
@@ -666,7 +684,7 @@ export function WikiLobby({
           queryKey: ["repowiki", "lobby-summaries"],
         });
       } else {
-        toast.error("移除自定义项目失败");
+        toast.error(tr("移除自定义项目失败", "Failed to remove custom project"));
       }
     },
     onError: (err) => {
@@ -715,9 +733,11 @@ export function WikiLobby({
       });
       const res = await summariesQuery.refetch();
       if (res.isError) {
-        toast.error("刷新失败，请检查 rwiki 环境");
+        toast.error(tr("刷新失败，请检查 rwiki 环境", "Refresh failed; check rwiki environment"));
       } else {
-        toast.show("已刷新项目 Wiki 状态", { variant: "success" });
+        toast.show(tr("已刷新项目 Wiki 状态", "Project Wiki status refreshed"), {
+          variant: "success",
+        });
       }
     } finally {
       setIsRefreshing(false);
@@ -820,7 +840,7 @@ export function WikiLobby({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="刷新项目列表"
+          accessibilityLabel={tr("刷新项目列表", "Refresh project list")}
           disabled={isRefreshing || summariesQuery.isFetching}
           onPress={() => void handleRefresh()}
           style={{
@@ -845,7 +865,7 @@ export function WikiLobby({
           />
           {isRefreshing && (
             <Text style={{ fontSize: 11.5, color: theme.colors.foregroundMuted }}>
-              刷新中...
+              {tr("刷新中...", "Refreshing...")}
             </Text>
           )}
         </Pressable>
@@ -868,7 +888,7 @@ export function WikiLobby({
           <TextInput
             value={searchText}
             onChangeText={setSearchText}
-            placeholder="搜索 Repo Wiki 项目"
+            placeholder={tr("搜索 Repo Wiki 项目", "Search Repo Wiki projects")}
             placeholderTextColor={theme.colors.foregroundMuted}
             style={{
               flex: 1,
@@ -880,7 +900,7 @@ export function WikiLobby({
           {searchText.length > 0 && (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="清空搜索"
+              accessibilityLabel={tr("清空搜索", "Clear search")}
               onPress={() => setSearchText("")}
             >
               <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
@@ -890,7 +910,7 @@ export function WikiLobby({
 
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="添加项目目录"
+          accessibilityLabel={tr("添加项目目录", "Add Project Folder")}
           onPress={() => setAddProjectOpen(true)}
           style={{
             flexDirection: "row",
@@ -913,14 +933,14 @@ export function WikiLobby({
                 color: theme.colors.accent,
               }}
             >
-              添加项目目录
+              {tr("添加项目目录", "Add Folder")}
             </Text>
           )}
         </Pressable>
 
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Provider 设置"
+          accessibilityLabel={tr("Provider 设置", "Provider Settings")}
           onPress={onOpenSettings}
           style={{
             flexDirection: "row",
@@ -937,7 +957,7 @@ export function WikiLobby({
           <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
           {!compact && (
             <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
-              Provider 设置
+              {tr("Provider 设置", "Provider Settings")}
             </Text>
           )}
         </Pressable>
@@ -972,7 +992,7 @@ export function WikiLobby({
                 color: theme.colors.foreground,
               }}
             >
-              将代码转化为
+              {tr("将代码转化为", "Turn your codebase into")}
             </Text>
             <View
               style={{
@@ -1006,7 +1026,7 @@ export function WikiLobby({
               color: theme.colors.foreground,
             }}
           >
-            涵盖技术栈与架构
+            {tr("涵盖技术栈与架构", "Covering architecture & modules")}
           </Text>
           {summariesQuery.data && !summariesQuery.data.rwikiAvailable && (
             <View
@@ -1034,18 +1054,21 @@ export function WikiLobby({
                     flex: 1,
                   }}
                 >
-                  当前机器尚未安装 rwiki CLI
+                  {tr("当前机器尚未安装 rwiki CLI", "rwiki CLI is not installed on this host")}
                 </Text>
               </View>
               <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-                点击下方按钮将从 GitHub Releases 下载对应平台预编译包，并严格校验 checksums.txt 的 SHA-256（缺失或不匹配时自动中止；如需从 Go 源码安装，请前往「Provider 设置」单独确认）。
+                {tr(
+                  "点击下方按钮将从 GitHub Releases 下载对应平台预编译包，并严格校验 checksums.txt 的 SHA-256（缺失或不匹配时自动中止；如需从 Go 源码安装，请前往「Provider 设置」单独确认）。",
+                  "Click below to download the matching release archive from GitHub Releases with strict SHA-256 verification against checksums.txt (aborts if missing or invalid; for Go source install, open Provider Settings).",
+                )}
               </Text>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="一键安装 rwiki"
+                  accessibilityLabel={tr("一键安装 rwiki", "Install rwiki")}
                   disabled={installMutation.isPending}
-                  onPress={() => installMutation.mutate()}
+                  onPress={() => setInstallConfirmOpen(true)}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
@@ -1069,13 +1092,15 @@ export function WikiLobby({
                       color: theme.colors.accentForeground,
                     }}
                   >
-                    {installMutation.isPending ? "正在安装 rwiki..." : "一键安装 rwiki"}
+                    {installMutation.isPending
+                      ? tr("正在安装 rwiki...", "Installing rwiki...")
+                      : tr("一键安装 rwiki", "Install rwiki")}
                   </Text>
                 </Pressable>
 
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="手动配置 rwiki 路径"
+                  accessibilityLabel={tr("手动配置 rwiki 路径", "Configure rwiki path")}
                   onPress={onOpenSettings}
                   style={{
                     flexDirection: "row",
@@ -1095,7 +1120,7 @@ export function WikiLobby({
                     color={theme.colors.foregroundMuted}
                   />
                   <Text style={{ fontSize: 12.5, color: theme.colors.foreground }}>
-                    手动指定路径
+                    {tr("手动指定路径", "Configure Path")}
                   </Text>
                 </Pressable>
               </View>
@@ -1116,9 +1141,9 @@ export function WikiLobby({
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             {(
               [
-                { key: "all", label: `全部 (${counts.all})` },
-                { key: "generated", label: `已生成 (${counts.generated})` },
-                { key: "ungenerated", label: `未生成 (${counts.ungenerated})` },
+                { key: "all", label: tr(`全部 (${counts.all})`, `All (${counts.all})`) },
+                { key: "generated", label: tr(`已生成 (${counts.generated})`, `Generated (${counts.generated})`) },
+                { key: "ungenerated", label: tr(`未生成 (${counts.ungenerated})`, `Not generated (${counts.ungenerated})`) },
               ] as const
             ).map((tab) => {
               const active = filterMode === tab.key;
@@ -1168,8 +1193,8 @@ export function WikiLobby({
             >
               {(
                 [
-                  { mode: "grid", icon: "LayoutGrid", label: "网格视图" },
-                  { mode: "list", icon: "List", label: "列表视图" },
+                  { mode: "grid", icon: "LayoutGrid", label: tr("网格视图", "Grid view") },
+                  { mode: "list", icon: "List", label: tr("列表视图", "List view") },
                 ] as const
               ).map((item) => {
                 const active = viewMode === item.mode;
@@ -1230,13 +1255,19 @@ export function WikiLobby({
               }}
             >
               {projects.length === 0
-                ? "当前 Paseo 还没有打开任何项目"
-                : "没有匹配的 Repo Wiki 项目"}
+                ? tr("当前 Paseo 还没有打开任何项目", "No projects open in Paseo yet")
+                : tr("没有匹配的 Repo Wiki 项目", "No matching Repo Wiki projects")}
             </Text>
             <Text style={{ fontSize: 12.5, color: theme.colors.foregroundMuted }}>
               {projects.length === 0
-                ? "在 Paseo 中打开项目后，这里会自动展示项目级 Repo Wiki 卡片。"
-                : "尝试切换上方筛选条件或清空搜索关键词。"}
+                ? tr(
+                    "在 Paseo 中打开项目后，这里会自动展示项目级 Repo Wiki 卡片。",
+                    "Open a project in Paseo or add a folder above to see its Repo Wiki card here.",
+                  )
+                : tr(
+                    "尝试切换上方筛选条件或清空搜索关键词。",
+                    "Try changing the filter or clearing the search box.",
+                  )}
             </Text>
           </View>
         ) : (
@@ -1277,7 +1308,7 @@ export function WikiLobby({
 
       {/* Add Custom Top-Level Project Modal */}
       <Modal
-        title="添加项目目录"
+        title={tr("添加项目目录", "Add Project Folder")}
         open={addProjectOpen}
         onOpenChange={setAddProjectOpen}
       >
@@ -1290,7 +1321,10 @@ export function WikiLobby({
                 lineHeight: 18,
               }}
             >
-              可将尚未在 Paseo 中打开的本机项目目录添加到大厅。进入项目后，可进一步扫描内部多个 Git 仓库或组合成大 Wiki。
+              {tr(
+                "可将尚未在 Paseo 中打开的本机项目目录添加到大厅。进入项目后，可进一步扫描内部多个 Git 仓库或组合成大 Wiki。",
+                "Add local project folders not yet opened in Paseo. Inside a project, you can scan nested Git repos or build composite Wikis.",
+              )}
             </Text>
 
             <View style={{ gap: 6 }}>
@@ -1301,13 +1335,13 @@ export function WikiLobby({
                   color: theme.colors.foreground,
                 }}
               >
-                项目目录路径（每行一个绝对路径）
+                {tr("项目目录路径（每行一个绝对路径）", "Project directory paths (one absolute path per line)")}
               </Text>
               <TextInput
                 value={customPathsInput}
                 onChangeText={setCustomPathsInput}
                 multiline
-                placeholder={"/Users/you/projects/LumenCortex\n/Users/you/projects/another-app"}
+                placeholder={"/Users/you/projects/my-workspace\n/Users/you/projects/another-app"}
                 placeholderTextColor={theme.colors.foregroundMuted}
                 style={{
                   minHeight: 76,
@@ -1333,12 +1367,12 @@ export function WikiLobby({
                   color: theme.colors.foreground,
                 }}
               >
-                自定义显示名称（可选，仅单路径生效）
+                {tr("自定义显示名称（可选，仅单路径生效）", "Custom display name (optional, single path only)")}
               </Text>
               <TextInput
                 value={customNameInput}
                 onChangeText={setCustomNameInput}
-                placeholder="留空则默认使用目录名"
+                placeholder={tr("留空则默认使用目录名", "Leave empty to use folder name")}
                 placeholderTextColor={theme.colors.foregroundMuted}
                 style={{
                   height: 36,
@@ -1363,7 +1397,7 @@ export function WikiLobby({
             >
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="取消"
+                accessibilityLabel={tr("取消", "Cancel")}
                 onPress={() => setAddProjectOpen(false)}
                 style={{
                   paddingHorizontal: 14,
@@ -1377,12 +1411,12 @@ export function WikiLobby({
                 <Text
                   style={{ fontSize: 12.5, color: theme.colors.foreground }}
                 >
-                  取消
+                  {tr("取消", "Cancel")}
                 </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="确认添加项目"
+                accessibilityLabel={tr("确认添加项目", "Confirm add project")}
                 disabled={
                   addCustomProjectsMutation.isPending ||
                   !customPathsInput.trim()
@@ -1417,13 +1451,23 @@ export function WikiLobby({
                     color: theme.colors.accentForeground,
                   }}
                 >
-                  {addCustomProjectsMutation.isPending ? "添加中..." : "确认添加"}
+                  {addCustomProjectsMutation.isPending
+                    ? tr("添加中...", "Adding...")
+                    : tr("确认添加", "Add Project")}
                 </Text>
               </Pressable>
             </View>
           </View>
         </Modal.Content>
       </Modal>
+
+      <InstallRwikiConfirmModal
+        open={installConfirmOpen}
+        onOpenChange={setInstallConfirmOpen}
+        theme={theme}
+        pending={installMutation.isPending}
+        onConfirm={() => installMutation.mutate()}
+      />
     </View>
   );
 }

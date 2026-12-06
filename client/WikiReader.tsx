@@ -16,7 +16,8 @@ import {
   View,
 } from "react-native";
 import type { WikiCatalogEntry, wikiReadRpc } from "../shared/rpc";
-import { formatZhDateTime, freshnessColor } from "./format";
+import { formatDateTime, freshnessColor } from "./format";
+import { useUiLocale } from "./i18n";
 
 export type WikiDocument = RpcOutput<typeof wikiReadRpc>;
 
@@ -143,6 +144,7 @@ export function WikiTabBar({
   onCloseTab(entryId: string): void;
   onCloseAllTabs(): void;
 }) {
+  const { tr } = useUiLocale();
   if (tabs.length === 0) return null;
 
   return (
@@ -191,7 +193,7 @@ export function WikiTabBar({
             >
               <Pressable
                 accessibilityRole="tab"
-                accessibilityLabel={`切换到 ${tab.title}`}
+                accessibilityLabel={tr(`切换到 ${tab.title}`, `Switch to ${tab.title}`)}
                 onPress={() => onSelectTab(tab.id)}
                 style={{
                   flexDirection: "row",
@@ -226,7 +228,7 @@ export function WikiTabBar({
 
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`关闭标签 ${tab.title}`}
+                accessibilityLabel={tr(`关闭标签 ${tab.title}`, `Close tab ${tab.title}`)}
                 onPress={() => onCloseTab(tab.id)}
                 hitSlop={4}
                 style={{
@@ -251,7 +253,7 @@ export function WikiTabBar({
       {tabs.length >= 2 && (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="关闭全部标签页"
+          accessibilityLabel={tr("关闭全部标签页", "Close all tabs")}
           onPress={onCloseAllTabs}
           style={{
             paddingHorizontal: 10,
@@ -266,7 +268,7 @@ export function WikiTabBar({
               color: theme.colors.foregroundMuted,
             }}
           >
-            关闭全部
+            {tr("关闭全部", "Close all")}
           </Text>
         </Pressable>
       )}
@@ -293,6 +295,7 @@ export function WikiReader({
   onSelectEntry(entryId: string): void;
   onGenerateSingleEntry?(entryId: string): void;
 }) {
+  const { locale, tr } = useUiLocale();
   const toast = useToast();
   const scrollRef = useRef<NativeScrollView>(null);
   const bodyTopOffset = useRef(0);
@@ -369,19 +372,19 @@ export function WikiReader({
     try {
       await copyText(`# ${doc.title}\n\n${doc.content}`);
       setCopiedDoc(true);
-      toast.show("已复制 Markdown 到剪贴板", { variant: "success" });
+      toast.show(tr("已复制 Markdown 到剪贴板", "Markdown copied to clipboard"), { variant: "success" });
       setTimeout(() => setCopiedDoc(false), 1800);
     } catch {
-      toast.error("复制失败");
+      toast.error(tr("复制失败", "Copy failed"));
     }
   };
 
   const handleCopySourceRef = async (refText: string) => {
     try {
       await copyText(refText);
-      toast.show(`已复制 ${refText}`, { variant: "success" });
+      toast.show(tr(`已复制 ${refText}`, `Copied ${refText}`), { variant: "success" });
     } catch {
-      toast.error("复制失败");
+      toast.error(tr("复制失败", "Copy failed"));
     }
   };
 
@@ -397,7 +400,7 @@ export function WikiReader({
     };
   }, [orderedEntries, doc.id]);
 
-  const updatedText = formatZhDateTime(doc.origin?.at);
+  const updatedText = formatDateTime(doc.origin?.at, locale);
   const showRightOutline =
     !compact && showToc && viewMode === "preview" && headings.length > 0;
 
@@ -433,7 +436,7 @@ export function WikiReader({
               color: theme.colors.foregroundMuted,
             }}
           >
-            {updatedText ? `最近更新: ${updatedText}` : doc.id}
+            {updatedText ? tr(`最近更新: ${updatedText}`, `Updated: ${updatedText}`) : doc.id}
           </Text>
 
           <View
@@ -469,7 +472,7 @@ export function WikiReader({
           {doc.sources.length > 0 && (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="查看 L4 源码引用"
+              accessibilityLabel={tr("查看 L4 源码引用", "Toggle L4 source citations")}
               onPress={() => setShowSources((v) => !v)}
               style={{
                 flexDirection: "row",
@@ -504,7 +507,7 @@ export function WikiReader({
                     : theme.colors.foregroundMuted,
                 }}
               >
-                源码引用 ({doc.sources.length})
+                {tr(`源码引用 (${doc.sources.length})`, `Sources (${doc.sources.length})`)}
               </Text>
             </Pressable>
           )}
@@ -515,7 +518,7 @@ export function WikiReader({
           {onGenerateSingleEntry && (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`重新生成 ${doc.title}`}
+              accessibilityLabel={tr(`重新生成 ${doc.title}`, `Regenerate ${doc.title}`)}
               disabled={isJobRunning}
               onPress={() => onGenerateSingleEntry(doc.id)}
               style={{
@@ -543,7 +546,7 @@ export function WikiReader({
                     color: theme.colors.foregroundMuted,
                   }}
                 >
-                  重新生成
+                  {tr("重新生成", "Regenerate")}
                 </Text>
               )}
             </Pressable>
@@ -551,7 +554,7 @@ export function WikiReader({
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="复制 Markdown"
+            accessibilityLabel={tr("复制 Markdown", "Copy Markdown")}
             onPress={() => void handleCopyMarkdown()}
             style={{
               height: 28,
@@ -583,7 +586,7 @@ export function WikiReader({
                     : theme.colors.foregroundMuted,
                 }}
               >
-                {copiedDoc ? "已复制" : "复制"}
+                {copiedDoc ? tr("已复制", "Copied") : tr("复制", "Copy")}
               </Text>
             )}
           </Pressable>
@@ -603,7 +606,7 @@ export function WikiReader({
           >
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="预览模式"
+              accessibilityLabel={tr("预览模式", "Preview mode")}
               onPress={() => setViewMode("preview")}
               style={{
                 width: 28,
@@ -629,7 +632,7 @@ export function WikiReader({
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Markdown 源码模式"
+              accessibilityLabel={tr("Markdown 源码模式", "Markdown source mode")}
               onPress={() => setViewMode("source")}
               style={{
                 width: 28,
@@ -657,7 +660,11 @@ export function WikiReader({
           {!compact && headings.length > 0 && viewMode === "preview" && (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={showToc ? "隐藏页内目录" : "显示页内目录"}
+              accessibilityLabel={
+                showToc
+                  ? tr("隐藏页内目录", "Hide page outline")
+                  : tr("显示页内目录", "Show page outline")
+              }
               onPress={() => setShowToc((v) => !v)}
               style={{
                 width: 28,
@@ -751,7 +758,7 @@ export function WikiReader({
                       <Pressable
                         key={relId}
                         accessibilityRole="button"
-                        accessibilityLabel={`打开相关条目 ${relId}`}
+                        accessibilityLabel={tr(`打开相关条目 ${relId}`, `Open related entry ${relId}`)}
                         onPress={() => onSelectEntry(relId)}
                         style={{
                           flexDirection: "row",
@@ -785,18 +792,25 @@ export function WikiReader({
                     <Pressable
                       key={relId}
                       accessibilityRole="button"
-                      accessibilityLabel={`生成缺失条目 ${relId}`}
+                      accessibilityLabel={tr(`生成缺失条目 ${relId}`, `Generate missing entry ${relId}`)}
                       onPress={() => {
                         if (isJobRunning) {
-                          toast.show(`「${relId}」尚未生成，请等待当前任务完成`, {
-                            variant: "info",
-                          });
+                          toast.show(
+                            tr(
+                              `「${relId}」尚未生成，请等待当前任务完成`,
+                              `"${relId}" is not generated yet; wait for the current run to finish`,
+                            ),
+                            { variant: "info" },
+                          );
                           return;
                         }
                         if (onGenerateSingleEntry) {
                           onGenerateSingleEntry(relId);
                         } else {
-                          toast.show(`「${relId}」尚未生成`, { variant: "info" });
+                          toast.show(
+                            tr(`「${relId}」尚未生成`, `"${relId}" is not generated yet`),
+                            { variant: "info" },
+                          );
                         }
                       }}
                       style={{
@@ -824,7 +838,7 @@ export function WikiReader({
                           color: theme.colors.foregroundMuted,
                         }}
                       >
-                        {relId}（待生成）
+                        {tr(`${relId}（待生成）`, `${relId} (pending)`)}
                       </Text>
                     </Pressable>
                   );
@@ -859,11 +873,14 @@ export function WikiReader({
                     color: theme.colors.foreground,
                   }}
                 >
-                  L4 源码引用与漂移状态（点击可复制路径）
+                  {tr(
+                    "L4 源码引用与漂移状态（点击可复制路径）",
+                    "L4 source citations & freshness (click to copy)",
+                  )}
                 </Text>
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="收起源码引用"
+                  accessibilityLabel={tr("收起源码引用", "Close source citations")}
                   onPress={() => setShowSources(false)}
                 >
                   <Icon
@@ -879,7 +896,7 @@ export function WikiReader({
                   <Pressable
                     key={`${src.ref}-${idx}`}
                     accessibilityRole="button"
-                    accessibilityLabel={`复制 ${label}`}
+                    accessibilityLabel={tr(`复制 ${label}`, `Copy ${label}`)}
                     onPress={() => void handleCopySourceRef(label)}
                     style={{
                       flexDirection: "row",
@@ -955,7 +972,10 @@ export function WikiReader({
                     color: theme.colors.foregroundMuted,
                   }}
                 >
-                  {doc.content.split(/\r?\n/).length} 行
+                  {tr(
+                    `${doc.content.split(/\r?\n/).length} 行`,
+                    `${doc.content.split(/\r?\n/).length} lines`,
+                  )}
                 </Text>
               </View>
               <Text
@@ -993,13 +1013,13 @@ export function WikiReader({
                       marginBottom: 2,
                     }}
                   >
-                    目录
+                    {tr("目录", "Contents")}
                   </Text>
                   {inlineTocHeadings.map((h, idx) => (
                     <Pressable
                       key={`inline-toc-${h.id}`}
                       accessibilityRole="button"
-                      accessibilityLabel={`跳转到章节 ${h.text}`}
+                      accessibilityLabel={tr(`跳转到章节 ${h.text}`, `Jump to ${h.text}`)}
                       onPress={() => scrollToHeading(h.id)}
                       style={{
                         flexDirection: "row",
@@ -1063,7 +1083,7 @@ export function WikiReader({
               {prevEntry ? (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`上一篇：${prevEntry.title}`}
+                  accessibilityLabel={tr(`上一篇：${prevEntry.title}`, `Previous: ${prevEntry.title}`)}
                   onPress={() => onSelectEntry(prevEntry.id)}
                   style={{
                     flex: 1,
@@ -1093,7 +1113,7 @@ export function WikiReader({
                         color: theme.colors.foregroundMuted,
                       }}
                     >
-                      上一篇
+                      {tr("上一篇", "Previous")}
                     </Text>
                   </View>
                   <Text
@@ -1114,7 +1134,7 @@ export function WikiReader({
               {nextEntry ? (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`下一篇：${nextEntry.title}`}
+                  accessibilityLabel={tr(`下一篇：${nextEntry.title}`, `Next: ${nextEntry.title}`)}
                   onPress={() => onSelectEntry(nextEntry.id)}
                   style={{
                     flex: 1,
@@ -1140,7 +1160,7 @@ export function WikiReader({
                         color: theme.colors.foregroundMuted,
                       }}
                     >
-                      下一篇
+                      {tr("下一篇", "Next")}
                     </Text>
                     <Icon
                       name="ChevronRight"
@@ -1192,12 +1212,12 @@ export function WikiReader({
                   marginBottom: 6,
                 }}
               >
-                页内目录
+                {tr("页内目录", "On this page")}
               </Text>
 
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="回到文档顶部"
+                accessibilityLabel={tr("回到文档顶部", "Back to top")}
                 onPress={scrollToTop}
                 style={{
                   paddingVertical: 4,
@@ -1226,7 +1246,7 @@ export function WikiReader({
                   <Pressable
                     key={`outline-${h.id}`}
                     accessibilityRole="button"
-                    accessibilityLabel={`跳转到 ${h.text}`}
+                    accessibilityLabel={tr(`跳转到 ${h.text}`, `Jump to ${h.text}`)}
                     onPress={() => scrollToHeading(h.id)}
                     style={{
                       paddingVertical: 4,

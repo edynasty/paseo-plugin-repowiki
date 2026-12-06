@@ -203,7 +203,12 @@ export async function findExportConflicts(
   const conflicts: string[] = [];
 
   for (const rawRel of plannedRelPaths) {
-    const rel = rawRel.replace(/\\/g, "/");
+    const safeRel = isSafeRelativeMarkerPath(rawRel);
+    if (!safeRel) {
+      conflicts.push(path.resolve(targetDir, rawRel));
+      continue;
+    }
+    const rel = safeRel;
     const fullPath = path.join(targetDir, ...rel.split("/"));
     let st;
     try {
@@ -321,20 +326,82 @@ function isErrnoCode(err: unknown, code: string): boolean {
   return (err as NodeJS.ErrnoException | undefined)?.code === code;
 }
 
+function commonAncestorDir(a: string, b: string): string {
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  const rootA = path.parse(pa).root;
+  const rootB = path.parse(pb).root;
+  if (rootA !== rootB) return rootB;
+  const partsA = pa.slice(rootA.length).split(path.sep).filter(Boolean);
+  const partsB = pb.slice(rootB.length).split(path.sep).filter(Boolean);
+  const shared: string[] = [];
+  const len = Math.min(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    if (partsA[i] !== partsB[i]) break;
+    shared.push(partsA[i]!);
+  }
+  return path.join(rootB, ...shared);
+}
+
+async function checkSegmentsForSymlinks(
+  startDir: string,
+  targetPath: string,
+): Promise<string | null> {
+  const normStart = path.resolve(startDir);
+  const normEnd = path.resolve(targetPath);
+  const rel = path.relative(normStart, normEnd);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return null;
+  }
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cur = normStart;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    const isDarwinRootAlias =
+      process.platform === "darwin" && DARWIN_SYSTEM_SYMLINK_ROOTS.has(cur);
+    try {
+      const st = await fs.lstat(cur);
+      if (st.isSymbolicLink() && !isDarwinRootAlias) {
+        return `导出已拒绝：导出路径包含符号链接目录 (${cur})，禁止跟随符号链接写入`;
+      }
+      if (!st.isDirectory() && !isDarwinRootAlias) {
+        return `导出已拒绝：导出路径包含非目录 (${cur})`;
+      }
+    } catch (err) {
+      if (isErrnoCode(err, "ENOENT")) break;
+      return `导出已拒绝：无法检查导出目录 (${cur})`;
+    }
+  }
+  return null;
+}
+
 /**
  * Verifies that the selected export root directory (and any existing parent
- * segments within `baseRoot` or `selectedBaseDir`) is not a symbolic link or
- * non-directory. Never confirmable — always a hard rejection.
+ * segments along the path) is not a symbolic link or non-directory.
+ * Never confirmable — always a hard rejection.
  */
 export async function assertSafeTargetDirRoot(
   resolvedDir: string,
   opts?: ExportRootSafetyOptions,
 ): Promise<string | null> {
   const normTarget = path.resolve(resolvedDir);
+  const walkStartFor = (dest: string): string => {
+    if (opts?.baseRoot) {
+      const normBase = path.resolve(opts.baseRoot);
+      if (isInsideDir(normBase, dest)) return normBase;
+      return commonAncestorDir(normBase, dest);
+    }
+    return path.parse(dest).root;
+  };
 
   if (opts?.selectedBaseDir) {
     const normSelected = path.resolve(opts.selectedBaseDir);
     if (normSelected !== normTarget) {
+      const selSegErr = await checkSegmentsForSymlinks(
+        walkStartFor(normSelected),
+        normSelected,
+      );
+      if (selSegErr) return selSegErr;
       try {
         const st = await fs.lstat(normSelected);
         if (st.isSymbolicLink()) {
@@ -350,6 +417,13 @@ export async function assertSafeTargetDirRoot(
       }
     }
   }
+
+  // Walk ALL existing intermediate segments along normTarget (catches ../symlink-dir/sub/out and /abs/symlink/sub/out)
+  const targetSegErr = await checkSegmentsForSymlinks(
+    walkStartFor(normTarget),
+    normTarget,
+  );
+  if (targetSegErr) return targetSegErr;
 
   // Check resolvedDir itself, or if it does not exist yet, its deepest existing ancestor.
   let targetExists = false;
@@ -390,33 +464,6 @@ export async function assertSafeTargetDirRoot(
       const parent = path.dirname(cur);
       if (parent === cur) break;
       cur = parent;
-    }
-  }
-
-  // When targetDir was given relative to baseRoot, reject any symlinked segment between baseRoot and resolvedDir.
-  if (opts?.baseRoot && opts.rawTargetDir) {
-    const trimmed = opts.rawTargetDir.trim() || "docs/wiki";
-    const expanded = trimmed.replace(/^~(?=$|[\\/])/, os.homedir());
-    const normBase = path.resolve(opts.baseRoot);
-    if (!path.isAbsolute(expanded) && isInsideDir(normBase, normTarget)) {
-      const rel = path.relative(normBase, normTarget);
-      const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
-      let cur = normBase;
-      for (const seg of segments) {
-        cur = path.join(cur, seg);
-        try {
-          const st = await fs.lstat(cur);
-          if (st.isSymbolicLink()) {
-            return `导出已拒绝：导出路径包含符号链接目录 (${cur})，禁止跟随符号链接写入`;
-          }
-          if (!st.isDirectory()) {
-            return `导出已拒绝：导出路径包含非目录 (${cur})`;
-          }
-        } catch (err) {
-          if (isErrnoCode(err, "ENOENT")) break;
-          return `导出已拒绝：无法检查导出目录 (${cur})`;
-        }
-      }
     }
   }
 

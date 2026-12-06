@@ -2,7 +2,7 @@
 
 A [Paseo](https://paseo.sh) plugin that integrates [RepoWiki (`rwiki`)](https://github.com/edynasty/RepoWiki) directly into your Paseo workspace, sidebar, and settings — so you can generate, browse, search, verify, and maintain bilingual repository knowledge alongside your projects.
 
-![RepoWiki for Paseo](assets/screenshot.png)
+![RepoWiki for Paseo](assets/screenshot-en.png)
 
 ## Features
 
@@ -37,7 +37,7 @@ paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki
 Or install a pinned release tag:
 
 ```bash
-paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki/tree/v0.2.3
+paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki/tree/v0.2.4
 ```
 
 Then open **Settings > Plugins > RepoWiki** in Paseo to verify `rwiki` detection and configure your preferred executor (Direct API or local coding agent CLI).
@@ -63,7 +63,7 @@ paseo plugin reload paseo-plugin-repowiki
 ```text
 paseo-plugin-repowiki/
 ├── paseo-plugin.json        # Plugin manifest, icon, media, and zh-CN translations
-├── index.client.tsx         # Client entry: sidebar, screens, panels, badges, /wiki command
+├── index.client.tsx         # Client entry: sidebar, screens, panels, /wiki command
 ├── index.server.ts          # Server entry: RPC registration and daemon lifecycle
 ├── client/                  # React Native UI components (WikiView, WikiTree, WikiReader, Lobby, Settings)
 ├── server/                  # rwiki runner, config sync, run tracking, shadow language workspaces

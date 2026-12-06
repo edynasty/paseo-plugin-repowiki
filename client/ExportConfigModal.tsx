@@ -20,6 +20,7 @@ import {
   wikiExportConfigSaveRpc,
   wikiExportRpc,
 } from "../shared/rpc";
+import { useUiLocale } from "./i18n";
 
 export interface ExportConfigModalProps {
   open: boolean;
@@ -44,6 +45,7 @@ export function ExportConfigModal({
   catalogPrefixes,
   compositeSpace,
 }: ExportConfigModalProps) {
+  const { tr } = useUiLocale();
   const toast = useToast();
   const queryClient = useQueryClient();
   const getExportConfig = useRpc(wikiExportConfigGetRpc);
@@ -90,7 +92,7 @@ export function ExportConfigModal({
     moduleExports: moduleExports
       .map((r) => ({
         ...r,
-        label: r.label.trim() || r.entryPrefix.trim() || "全部",
+        label: r.label.trim() || r.entryPrefix.trim() || tr("全部", "All"),
         entryPrefix: r.entryPrefix.trim(),
         targetDir: r.targetDir.trim(),
       }))
@@ -105,17 +107,17 @@ export function ExportConfigModal({
       }),
     onSuccess: (res) => {
       if (!res.ok) {
-        toast.error(res.error || "保存导出配置失败");
+        toast.error(res.error || tr("保存导出配置失败", "Failed to save export settings"));
         return;
       }
       void queryClient.invalidateQueries({
         queryKey: ["repowiki", "export-config", rootPath],
       });
       void queryClient.invalidateQueries({ queryKey: ["repowiki", "registry"] });
-      toast.show("导出配置已保存", { variant: "success" });
+      toast.show(tr("导出配置已保存", "Export settings saved"), { variant: "success" });
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "保存失败");
+      toast.error(err instanceof Error ? err.message : tr("保存失败", "Save failed"));
     },
   });
 
@@ -131,7 +133,7 @@ export function ExportConfigModal({
         config: buildCurrentConfig(),
       });
       if (!saved.ok) {
-        throw new Error(saved.error || "导出配置校验失败");
+        throw new Error(saved.error || tr("导出配置校验失败", "Export configuration validation failed"));
       }
       return runExport({
         rootPath,
@@ -155,9 +157,13 @@ export function ExportConfigModal({
           moduleRuleIds: vars.moduleRuleIds,
           conflictingFiles: res.conflictingFiles ?? [],
         });
-        toast.show("目标目录存在冲突文件，请先核对并确认是否覆盖", {
-          variant: "warning",
-        });
+        toast.show(
+          tr(
+            "目标目录存在冲突文件，请先核对并确认是否覆盖",
+            "Conflicting files found in target folder; review and confirm overwrite",
+          ),
+          { variant: "warning" },
+        );
         return;
       }
       setPendingOverwrite(null);
@@ -168,7 +174,7 @@ export function ExportConfigModal({
       }
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "导出失败");
+      toast.error(err instanceof Error ? err.message : tr("导出失败", "Export failed"));
     },
   });
 
@@ -206,7 +212,10 @@ export function ExportConfigModal({
 
   const handleSeedFromCatalogGroups = () => {
     if (catalogPrefixes.length === 0) {
-      toast.show("当前 Wiki 暂无可填充的模块前缀", { variant: "info" });
+      toast.show(
+        tr("当前 Wiki 暂无可填充的模块前缀", "No module prefixes available in current Wiki"),
+        { variant: "info" },
+      );
       return;
     }
     setModuleExports((prev) => {
@@ -228,7 +237,7 @@ export function ExportConfigModal({
 
   return (
     <Modal
-      title={`导出配置与执行 · ${spaceName}`}
+      title={tr(`导出配置与执行 · ${spaceName}`, `Export Settings · ${spaceName}`)}
       open={open}
       onOpenChange={onOpenChange}
     >
@@ -267,7 +276,10 @@ export function ExportConfigModal({
                       color: theme.colors.foreground,
                     }}
                   >
-                    确认覆盖以下 {pendingOverwrite.conflictingFiles.length} 个已有文件？
+                    {tr(
+                      `确认覆盖以下 ${pendingOverwrite.conflictingFiles.length} 个已有文件？`,
+                      `Overwrite ${pendingOverwrite.conflictingFiles.length} existing file(s)?`,
+                    )}
                   </Text>
                 </View>
 
@@ -278,7 +290,10 @@ export function ExportConfigModal({
                     lineHeight: 17,
                   }}
                 >
-                  以下文件并非由 RepoWiki 生成，或在上次导出后被本地修改过。本次导出尚未写入任何文件；请核对具体路径后再决定是否覆盖：
+                  {tr(
+                    "以下文件并非由 RepoWiki 生成，或在上次导出后被本地修改过。本次导出尚未写入任何文件；请核对具体路径后再决定是否覆盖：",
+                    "These files are not owned by RepoWiki or were modified locally after the last export. Nothing has been written yet; review the paths before confirming:",
+                  )}
                 </Text>
 
                 <View
@@ -320,7 +335,7 @@ export function ExportConfigModal({
                 >
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel="取消覆盖导出"
+                    accessibilityLabel={tr("取消覆盖导出", "Cancel overwrite export")}
                     onPress={() => setPendingOverwrite(null)}
                     style={{
                       paddingHorizontal: 12,
@@ -337,12 +352,12 @@ export function ExportConfigModal({
                         color: theme.colors.foreground,
                       }}
                     >
-                      取消
+                      {tr("取消", "Cancel")}
                     </Text>
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel="确认覆盖以上文件并导出"
+                    accessibilityLabel={tr("确认覆盖以上文件并导出", "Confirm overwrite and export")}
                     disabled={exportMutation.isPending}
                     onPress={() =>
                       exportMutation.mutate({
@@ -375,8 +390,8 @@ export function ExportConfigModal({
                       }}
                     >
                       {exportMutation.isPending
-                        ? "覆盖导出中..."
-                        : "确认覆盖以上文件并导出"}
+                        ? tr("覆盖导出中...", "Overwriting...")
+                        : tr("确认覆盖以上文件并导出", "Overwrite & Export")}
                     </Text>
                   </Pressable>
                 </View>
@@ -401,7 +416,7 @@ export function ExportConfigModal({
                   color: theme.colors.foreground,
                 }}
               >
-                整库导出目录
+                {tr("整库导出目录", "Whole-Space Export Directory")}
               </Text>
               <Text
                 style={{
@@ -409,13 +424,16 @@ export function ExportConfigModal({
                   color: theme.colors.foregroundMuted,
                 }}
               >
-                支持相对当前空间根目录（如 docs/wiki）或任意绝对路径。注意：不能导出到 .rwiki/ 内部。
+                {tr(
+                  "支持相对当前空间根目录（如 docs/wiki）或任意绝对路径。注意：不能导出到 .rwiki/ 内部。",
+                  "Relative to space root (e.g. docs/wiki) or any absolute path. Destinations inside .rwiki/ or symlinks are rejected.",
+                )}
               </Text>
 
               <TextInput
                 value={defaultDir}
                 onChangeText={setDefaultDir}
-                placeholder="docs/wiki 或 /Users/.../wiki-output"
+                placeholder={tr("docs/wiki 或 /Users/.../wiki-output", "docs/wiki or /path/to/wiki-output")}
                 style={{ fontSize: 12.5, fontFamily: "monospace" }}
               />
 
@@ -486,7 +504,7 @@ export function ExportConfigModal({
                   <Text
                     style={{ fontSize: 12, color: theme.colors.foreground }}
                   >
-                    按语言分目录（/{language}）
+                    {tr(`按语言分目录（/${language}）`, `Split by language (/${language})`)}
                   </Text>
                 </Pressable>
               </View>
@@ -527,7 +545,7 @@ export function ExportConfigModal({
                       color: theme.colors.accentForeground,
                     }}
                   >
-                    立即导出整库
+                    {tr("立即导出整库", "Export Whole Space")}
                   </Text>
                 </Pressable>
 
@@ -547,7 +565,7 @@ export function ExportConfigModal({
                   <Text
                     style={{ fontSize: 12.5, color: theme.colors.foreground }}
                   >
-                    仅保存配置
+                    {tr("仅保存配置", "Save Settings")}
                   </Text>
                 </Pressable>
               </View>
@@ -580,7 +598,7 @@ export function ExportConfigModal({
                     color: theme.colors.foreground,
                   }}
                 >
-                  按模块映射导出（像 module 一样指定目标目录）
+                  {tr("按模块映射导出（像 module 一样指定目标目录）", "Per-Module Export Rules")}
                 </Text>
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                   {compositeSpace && (
@@ -599,7 +617,7 @@ export function ExportConfigModal({
                       <Text
                         style={{ fontSize: 11.5, color: theme.colors.accent }}
                       >
-                        从组合子成员填充
+                        {tr("从组合子成员填充", "Fill from composite")}
                       </Text>
                     </Pressable>
                   )}
@@ -622,7 +640,7 @@ export function ExportConfigModal({
                           color: theme.colors.foregroundMuted,
                         }}
                       >
-                        从目录大纲填充
+                        {tr("从目录大纲填充", "Fill from catalog")}
                       </Text>
                     </Pressable>
                   )}
@@ -645,7 +663,7 @@ export function ExportConfigModal({
                     <Text
                       style={{ fontSize: 11.5, color: theme.colors.foreground }}
                     >
-                      新增规则
+                      {tr("新增规则", "Add Rule")}
                     </Text>
                   </Pressable>
                 </View>
@@ -657,7 +675,10 @@ export function ExportConfigModal({
                   color: theme.colors.foregroundMuted,
                 }}
               >
-                按词条目录前缀或组合子成员匹配文档，分别导出到各自指定目录（组合子成员的相对路径默认相对于该子仓库自身根目录）。
+                {tr(
+                  "按词条目录前缀或组合子成员匹配文档，分别导出到各自指定目录（组合子成员的相对路径默认相对于该子仓库自身根目录）。",
+                  "Match entries by prefix or composite member and export each module to its own target folder (relative paths for composite members resolve against that member's root).",
+                )}
               </Text>
 
               {moduleExports.length === 0 ? (
@@ -668,7 +689,10 @@ export function ExportConfigModal({
                     paddingVertical: 6,
                   }}
                 >
-                  暂无模块导出规则，点击上方按钮添加或一键填充。
+                  {tr(
+                    "暂无模块导出规则，点击上方按钮添加或一键填充。",
+                    "No module export rules yet. Use the buttons above to add or populate rules.",
+                  )}
                 </Text>
               ) : (
                 <View style={{ gap: 8 }}>
@@ -729,7 +753,10 @@ export function ExportConfigModal({
                                 ),
                               )
                             }
-                            placeholder="模块前缀（如 core / cli-commands，留空=全部）"
+                            placeholder={tr(
+                              "模块前缀（如 core / cli-commands，留空=全部）",
+                              "Module prefix (e.g. core, empty = all)",
+                            )}
                             style={{ fontSize: 12 }}
                           />
                         </View>
@@ -754,7 +781,7 @@ export function ExportConfigModal({
                           <Text
                             style={{ fontSize: 11, color: theme.colors.accent }}
                           >
-                            导出
+                            {tr("导出", "Export")}
                           </Text>
                         </Pressable>
 
@@ -784,7 +811,10 @@ export function ExportConfigModal({
                             ),
                           )
                         }
-                        placeholder="导出目标目录（如 docs/wiki 或 /abs/path）"
+                        placeholder={tr(
+                          "导出目标目录（如 docs/wiki 或 /abs/path）",
+                          "Target directory (e.g. docs/wiki or /abs/path)",
+                        )}
                         style={{ fontSize: 11.5, fontFamily: "monospace" }}
                       />
                     </View>
@@ -827,7 +857,10 @@ export function ExportConfigModal({
                         color: theme.colors.accentForeground,
                       }}
                     >
-                      一键导出全部已启用模块 ({moduleExports.filter((r) => r.enabled).length})
+                      {tr(
+                        `一键导出全部已启用模块 (${moduleExports.filter((r) => r.enabled).length})`,
+                        `Export All Enabled Modules (${moduleExports.filter((r) => r.enabled).length})`,
+                      )}
                     </Text>
                   </Pressable>
                 </View>
@@ -853,7 +886,7 @@ export function ExportConfigModal({
                     color: theme.colors.foreground,
                   }}
                 >
-                  最近导出结果
+                  {tr("最近导出结果", "Recent Export Results")}
                 </Text>
                 {lastResults.map((item) => (
                   <View key={item.id} style={{ gap: 2 }}>
@@ -865,7 +898,7 @@ export function ExportConfigModal({
                           : theme.colors.statusDanger,
                       }}
                     >
-                      {item.ok ? "✓" : "✗"} {item.label}：{item.message}
+                      {item.ok ? "✓" : "✗"} {item.label}: {item.message}
                     </Text>
                   </View>
                 ))}

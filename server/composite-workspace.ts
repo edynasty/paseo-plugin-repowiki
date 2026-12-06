@@ -7,12 +7,14 @@ import type {
   ProjectSpacesConfig,
 } from "../shared/rpc";
 import {
+  assertConfinedNoSymlinkPath,
   canonicalizeDir,
   detectGitRepoInfo,
   emptyProjectSpaces,
   findCompositeByRootPath,
   getCompositeMirrorsBaseDir,
   isExistingDirectory,
+  isInsideDir,
   sanitizeModuleName,
   stablePathId,
   updateWorkspaceRegistry,
@@ -65,30 +67,19 @@ async function withMirrorLock<T>(key: string, fn: () => Promise<T>): Promise<T> 
 }
 
 /**
- * Checks whether all enabled members share a single common parent directory
- * (specifically `projectRoot` if they all live under it) so zero-copy `shared-parent`
- * mode can be used without copying files.
+ * Checks whether all enabled members reside inside `projectRoot` so zero-copy
+ * `shared-parent` mode can be used without writing outside the user's project.
+ * Members outside `projectRoot` always use an isolated `composite-mirror`.
  */
 function findSharedParentRoot(
   projectRoot: string,
   enabledMembers: CompositeMember[],
 ): string | null {
   if (enabledMembers.length === 0) return null;
-  const allInsideProject = enabledMembers.every((m) => {
-    const rel = path.relative(projectRoot, m.sourcePath);
-    return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
-  });
-  if (allInsideProject) return projectRoot;
-
-  // Check if all enabled members share the exact same immediate parent directory
-  const firstParent = path.dirname(enabledMembers[0]!.sourcePath);
-  if (
-    firstParent &&
-    enabledMembers.every((m) => path.dirname(m.sourcePath) === firstParent)
-  ) {
-    return firstParent;
-  }
-  return null;
+  const allInsideProject = enabledMembers.every((m) =>
+    isInsideDir(projectRoot, m.sourcePath),
+  );
+  return allInsideProject ? projectRoot : null;
 }
 
 function makeCompositeSlug(name: string, id: string): string {
@@ -227,14 +218,17 @@ export async function upsertCompositeSpace(input: {
       ? "shared-parent"
       : "composite-mirror";
 
+    const mirrorsBaseDir = getCompositeMirrorsBaseDir();
+    const canReuseMirrorRoot =
+      existing?.mode === "composite-mirror" &&
+      Boolean(existing.rootPath) &&
+      isInsideDir(mirrorsBaseDir, existing.rootPath);
+
     const rootPath = useSharedParent
       ? candidateSharedParent!
-      : existing?.mode === "composite-mirror" && existing.rootPath
-        ? existing.rootPath
-        : path.join(
-            getCompositeMirrorsBaseDir(),
-            makeCompositeSlug(name, compositeId),
-          );
+      : canReuseMirrorRoot
+        ? existing!.rootPath
+        : path.join(mirrorsBaseDir, makeCompositeSlug(name, compositeId));
 
     const composite: CompositeSpace = {
       id: compositeId,
@@ -298,11 +292,15 @@ export async function removeCompositeSpace(input: {
   });
 
   if (removedMirrorRoot) {
-    const base = path.resolve(getCompositeMirrorsBaseDir());
-    const resolved = path.resolve(removedMirrorRoot);
-    // Strict confinement check: only delete directories strictly inside plugin-owned composite-wikis/
-    if (resolved.startsWith(base + path.sep)) {
-      await fs.rm(resolved, { recursive: true, force: true }).catch(() => {});
+    try {
+      const { resolvedTarget } = await assertConfinedNoSymlinkPath(
+        getCompositeMirrorsBaseDir(),
+        removedMirrorRoot,
+        "Composite mirror root",
+      );
+      await fs.rm(resolvedTarget, { recursive: true, force: true }).catch(() => {});
+    } catch {
+      // Refuse to delete paths outside plugin-owned composite-wikis/ or containing symlinks
     }
   }
 
@@ -310,7 +308,6 @@ export async function removeCompositeSpace(input: {
 }
 
 function yamlQuote(value: string): string {
-  if (/^[A-Za-z0-9._/-]+$/.test(value)) return value;
   return JSON.stringify(value);
 }
 
@@ -325,15 +322,37 @@ export async function syncRwikiConfigModulesAndExclude(
   excludes: string[],
   options?: { createIfMissing?: boolean; projectName?: string; defaultLanguage?: string },
 ): Promise<void> {
-  const rwikiDir = path.join(dir, ".rwiki");
+  const canonicalDir = await canonicalizeDir(dir);
+  const rwikiDir = path.join(canonicalDir, ".rwiki");
   const cfgPath = path.join(rwikiDir, "config.yaml");
+
+  // Reject symlinked .rwiki or config.yaml to prevent writing outside the workspace
+  try {
+    const rwikiStat = await fs.lstat(rwikiDir);
+    if (rwikiStat.isSymbolicLink() || !rwikiStat.isDirectory()) {
+      throw new Error(`Refusing to modify non-directory or symlinked .rwiki: ${rwikiDir}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+
   let existing = "";
   let fileExists = false;
   try {
+    const cfgStat = await fs.lstat(cfgPath);
+    if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
+      throw new Error(`Refusing to modify symlinked or non-file config.yaml: ${cfgPath}`);
+    }
     existing = await fs.readFile(cfgPath, "utf8");
     fileExists = true;
-  } catch {
-    fileExists = false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      fileExists = false;
+    } else {
+      throw err;
+    }
   }
 
   if (!fileExists && !options?.createIfMissing) {
@@ -409,8 +428,22 @@ export async function syncRwikiConfigModulesAndExclude(
  * - Skips `.git`, `.rwiki`, `node_modules`, and generated build directories
  * - Prunes stale files/dirs in `dstDir` that no longer exist in `srcDir`
  */
-async function syncDirIncremental(srcDir: string, dstDir: string): Promise<void> {
-  await fs.mkdir(dstDir, { recursive: true });
+async function syncDirIncremental(
+  srcDir: string,
+  dstDir: string,
+  mirrorRoot: string,
+): Promise<void> {
+  const { resolvedTarget: safeDstDir } = await assertConfinedNoSymlinkPath(
+    mirrorRoot,
+    dstDir,
+    "Mirror directory",
+  );
+  await fs.mkdir(safeDstDir, { recursive: true });
+  const dstDirStat = await fs.lstat(safeDstDir);
+  if (dstDirStat.isSymbolicLink() || !dstDirStat.isDirectory()) {
+    throw new Error(`Mirror target is not a real directory: ${safeDstDir}`);
+  }
+
   const srcEntries = await fs.readdir(srcDir, { withFileTypes: true });
   const keepNames = new Set<string>();
 
@@ -422,16 +455,22 @@ async function syncDirIncremental(srcDir: string, dstDir: string): Promise<void>
     }
     keepNames.add(entry.name);
     const srcPath = path.join(srcDir, entry.name);
-    const dstPath = path.join(dstDir, entry.name);
+    const dstPath = path.join(safeDstDir, entry.name);
 
     if (entry.isDirectory()) {
-      await syncDirIncremental(srcPath, dstPath);
+      await syncDirIncremental(srcPath, dstPath, mirrorRoot);
     } else if (entry.isFile()) {
-      const srcStat = await fs.stat(srcPath);
+      const srcStat = await fs.lstat(srcPath);
+      if (srcStat.isSymbolicLink() || !srcStat.isFile()) continue;
+
       let needsCopy = true;
+      let dstIsSymlinkOrDir = false;
       try {
         const dstStat = await fs.lstat(dstPath);
-        if (
+        if (dstStat.isSymbolicLink() || dstStat.isDirectory()) {
+          dstIsSymlinkOrDir = true;
+          needsCopy = true;
+        } else if (
           dstStat.isFile() &&
           dstStat.size === srcStat.size &&
           Math.abs(dstStat.mtimeMs - srcStat.mtimeMs) < 10
@@ -442,17 +481,30 @@ async function syncDirIncremental(srcDir: string, dstDir: string): Promise<void>
         needsCopy = true;
       }
       if (needsCopy) {
-        await fs.copyFile(srcPath, dstPath);
-        await fs.utimes(dstPath, srcStat.atime, srcStat.mtime).catch(() => {});
+        if (dstIsSymlinkOrDir) {
+          await fs.rm(dstPath, { recursive: true, force: true });
+        }
+        const tmpDst = `${dstPath}.tmp-${process.pid}-${crypto.randomUUID()}`;
+        try {
+          await fs.copyFile(srcPath, tmpDst);
+          await fs.utimes(tmpDst, srcStat.atime, srcStat.mtime).catch(() => {});
+          await fs.rename(tmpDst, dstPath);
+        } catch (err) {
+          await fs.rm(tmpDst, { force: true }).catch(() => {});
+          throw err;
+        }
       }
     }
   }
 
   // Prune files/dirs in dstDir removed from srcDir
-  const dstEntries = await fs.readdir(dstDir, { withFileTypes: true });
+  const dstEntries = await fs.readdir(safeDstDir, { withFileTypes: true });
   for (const entry of dstEntries) {
     if (!keepNames.has(entry.name)) {
-      await fs.rm(path.join(dstDir, entry.name), { recursive: true, force: true });
+      const candidate = path.join(safeDstDir, entry.name);
+      if (isInsideDir(mirrorRoot, candidate)) {
+        await fs.rm(candidate, { recursive: true, force: true });
+      }
     }
   }
 }
@@ -461,32 +513,60 @@ export async function syncCompositeMirror(
   composite: CompositeSpace,
 ): Promise<void> {
   await withMirrorLock(composite.id, async () => {
-    const root = composite.rootPath;
-    await fs.mkdir(root, { recursive: true });
+    const mirrorsBaseDir = getCompositeMirrorsBaseDir();
+    await fs.mkdir(mirrorsBaseDir, { recursive: true });
+    const { resolvedTarget: safeRoot } = await assertConfinedNoSymlinkPath(
+      mirrorsBaseDir,
+      composite.rootPath,
+      "Composite mirror root",
+    );
+    await fs.mkdir(safeRoot, { recursive: true });
+    const rootStat = await fs.lstat(safeRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(`Composite mirror root is not a real directory: ${safeRoot}`);
+    }
 
     const enabled = composite.members.filter((m) => m.enabled);
     const activeTopSegments = new Set<string>([".rwiki"]);
+    const safeModuleGlobs: string[] = [];
 
     for (const member of enabled) {
-      const topSegment = member.moduleName.split("/")[0] || member.moduleName;
+      const safeModName = sanitizeModuleName(
+        member.moduleName,
+        path.basename(member.sourcePath) || "module",
+      );
+      const parts = safeModName.split("/").filter(Boolean);
+      if (parts.length === 0) continue;
+      const topSegment = parts[0]!;
+      if (topSegment === ".rwiki" || topSegment === ".git" || topSegment === ".repowiki") {
+        continue;
+      }
       activeTopSegments.add(topSegment);
-      const memberDst = path.join(root, ...member.moduleName.split("/"));
+      safeModuleGlobs.push(safeModName);
+
+      const { resolvedTarget: memberDst } = await assertConfinedNoSymlinkPath(
+        safeRoot,
+        path.join(safeRoot, ...parts),
+        `Composite member "${safeModName}"`,
+      );
       if (await isExistingDirectory(member.sourcePath)) {
-        await syncDirIncremental(member.sourcePath, memberDst);
+        await syncDirIncremental(member.sourcePath, memberDst, safeRoot);
       }
     }
 
     // Prune top-level entries for disabled/removed members while strictly keeping `.rwiki/`
-    const rootEntries = await fs.readdir(root, { withFileTypes: true });
+    const rootEntries = await fs.readdir(safeRoot, { withFileTypes: true });
     for (const entry of rootEntries) {
       if (entry.name === ".rwiki") continue;
       if (!activeTopSegments.has(entry.name)) {
-        await fs.rm(path.join(root, entry.name), { recursive: true, force: true });
+        const candidate = path.join(safeRoot, entry.name);
+        if (isInsideDir(safeRoot, candidate)) {
+          await fs.rm(candidate, { recursive: true, force: true });
+        }
       }
     }
 
-    const moduleGlobs = enabled.map((m) => m.moduleName);
-    await syncRwikiConfigModulesAndExclude(root, moduleGlobs, [], {
+    await syncRwikiConfigModulesAndExclude(safeRoot, safeModuleGlobs, [], {
       createIfMissing: false,
       projectName: composite.name,
     });

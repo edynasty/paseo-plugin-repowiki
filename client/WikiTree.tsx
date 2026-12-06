@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { WikiCatalogEntry, WikiProgressTask } from "../shared/rpc";
 import { freshnessColor } from "./format";
+import { useUiLocale } from "./i18n";
 
 export interface WikiTreeNode {
   key: string;
@@ -233,6 +234,7 @@ function TreeNodeRow({
   onSelectEntry(entryId: string): void;
   onRetryEntry?(entryId: string): void;
 }) {
+  const { tr } = useUiLocale();
   const isCollapsed = !forceExpanded && collapsedFolders.has(node.key);
   const isActive = Boolean(node.entry && node.entry.id === selectedEntryId);
   const task = node.entry ? taskStatusMap?.get(node.entry.id) : undefined;
@@ -294,7 +296,7 @@ function TreeNodeRow({
           {node.isFolder && (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`折叠或展开 ${node.name}`}
+              accessibilityLabel={tr(`折叠或展开 ${node.name}`, `Toggle ${node.name}`)}
               onPress={() => onToggleFolder(node.key)}
               style={{
                 width: 14,
@@ -348,7 +350,7 @@ function TreeNodeRow({
             {onRetryEntry && (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`重试生成 ${node.name}`}
+                accessibilityLabel={tr(`重试生成 ${node.name}`, `Retry generating ${node.name}`)}
                 hitSlop={4}
                 onPress={() => onRetryEntry(node.entry!.id)}
                 style={{
@@ -448,6 +450,7 @@ export function WikiTree({
   onRetryEntry?(entryId: string): void;
   onAllCollapsedChange?(allCollapsed: boolean): void;
 }) {
+  const { tr } = useUiLocale();
   const normalizedFilter = filterText.trim().toLowerCase();
 
   const filteredEntries = useMemo(() => {
@@ -518,10 +521,16 @@ export function WikiTree({
     return (
       <View style={{ paddingHorizontal: 10, paddingVertical: 14, gap: 4 }}>
         <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-          目录中无匹配「{filterText.trim()}」的页面
+          {tr(
+            `目录中无匹配「${filterText.trim()}」的页面`,
+            `No pages matching "${filterText.trim()}"`,
+          )}
         </Text>
         <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-          按回车键可在正文中进行全文检索
+          {tr(
+            "按回车键可在正文中进行全文检索",
+            "Press Enter to search full page contents",
+          )}
         </Text>
       </View>
     );
