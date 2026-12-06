@@ -128,6 +128,18 @@ function isValidExportMarker(raw: unknown): raw is ExportedJsonPayload {
   return true;
 }
 
+function isSafeRelativeMarkerPath(raw: string): string | null {
+  const normalized = raw.replace(/\\/g, "/");
+  if (!normalized || normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    return null;
+  }
+  const parts = normalized.split("/");
+  if (parts.some((seg) => !seg || seg === "." || seg === "..")) {
+    return null;
+  }
+  return parts.join("/");
+}
+
 async function readExistingExportMarker(
   targetDir: string,
 ): Promise<{
@@ -156,8 +168,10 @@ async function readExistingExportMarker(
           typeof item.sha256 === "string" &&
           /^[0-9a-f]{64}$/i.test(item.sha256)
         ) {
-          ownedMap.set(item.path.replace(/\\/g, "/"), {
-            path: item.path.replace(/\\/g, "/"),
+          const safeRel = isSafeRelativeMarkerPath(item.path);
+          if (!safeRel) continue;
+          ownedMap.set(safeRel, {
+            path: safeRel,
             size: item.size,
             sha256: item.sha256.toLowerCase(),
           });
@@ -866,41 +880,11 @@ export async function runWikiExport(params: {
         continue;
       }
 
-      // Read prior owned stamps so we can safely prune stale unmodified RepoWiki-owned files
-      const prior = await readExistingExportMarker(plan.resolvedDir);
-      const nextRelSet = new Set(plan.filesToWrite.map((f) => f.rel));
-
       await fs.mkdir(plan.resolvedDir, { recursive: true });
       for (const file of plan.filesToWrite) {
         const dstPath = path.join(plan.resolvedDir, ...file.rel.split("/"));
         await fs.mkdir(path.dirname(dstPath), { recursive: true });
         await fs.writeFile(dstPath, file.data);
-      }
-
-      // Conservatively prune previously owned files that are no longer in this export,
-      // ONLY if their current size & SHA-256 still match the recorded stamp.
-      if (prior.valid) {
-        for (const [oldRel, oldStamp] of prior.ownedMap.entries()) {
-          if (nextRelSet.has(oldRel) || oldRel === EXPORT_MARKER_NAME) continue;
-          const oldFull = path.join(plan.resolvedDir, ...oldRel.split("/"));
-          try {
-            const st = await fs.lstat(oldFull);
-            if (!st.isFile() || st.isSymbolicLink() || st.size !== oldStamp.size) {
-              continue;
-            }
-            const buf = await fs.readFile(oldFull);
-            const sha = crypto
-              .createHash("sha256")
-              .update(buf)
-              .digest("hex")
-              .toLowerCase();
-            if (sha === oldStamp.sha256) {
-              await fs.rm(oldFull, { force: true });
-            }
-          } catch {
-            // ignore
-          }
-        }
       }
 
       results.push({
