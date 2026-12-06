@@ -8,6 +8,7 @@ import {
 import {
   Icon,
   Loading,
+  Modal,
   ScrollView,
   TextInput,
   useToast,
@@ -16,9 +17,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  type ProjectSpacesConfig,
   type ProjectWikiSummary,
+  wikiCustomProjectsRemoveRpc,
+  wikiCustomProjectsUpsertRpc,
   wikiInstallRwikiRpc,
   wikiProjectsSummaryRpc,
+  wikiRegistryGetRpc,
 } from "../shared/rpc";
 import { formatZhDate } from "./format";
 
@@ -34,6 +39,130 @@ interface ProjectMeta {
   key: string;
   rootPath: string;
   displayName: string;
+  isCustom?: boolean;
+  customId?: string;
+}
+
+function normalizePathKey(p: string): string {
+  const trimmed = p.trim();
+  return trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, "") : trimmed;
+}
+
+function getSpacesForProject(
+  projectSpaces: Record<string, ProjectSpacesConfig> | undefined,
+  rootPath: string,
+): ProjectSpacesConfig | undefined {
+  if (!projectSpaces) return undefined;
+  if (projectSpaces[rootPath]) return projectSpaces[rootPath];
+  const norm = normalizePathKey(rootPath);
+  for (const [k, v] of Object.entries(projectSpaces)) {
+    if (normalizePathKey(k) === norm) return v;
+  }
+  return undefined;
+}
+
+function collectProjectSubRoots(
+  rootPath: string,
+  spaces?: ProjectSpacesConfig,
+): string[] {
+  if (!spaces) return [];
+  const normRoot = normalizePathKey(rootPath);
+  const out: string[] = [];
+  const seen = new Set<string>([normRoot]);
+  for (const c of spaces.composites) {
+    const norm = normalizePathKey(c.rootPath);
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(c.rootPath);
+    }
+  }
+  for (const f of spaces.folders) {
+    const norm = normalizePathKey(f.path);
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(f.path);
+    }
+  }
+  return out;
+}
+
+function aggregateProjectSummary(
+  rootPath: string,
+  summaryMap: Record<string, ProjectWikiSummary>,
+  spaces?: ProjectSpacesConfig,
+): {
+  summary: ProjectWikiSummary | undefined;
+  subSpaceCount: number;
+  compositeCount: number;
+} {
+  const subRoots = collectProjectSubRoots(rootPath, spaces);
+  const compositeCount = spaces?.composites.length ?? 0;
+  const subSpaceCount = subRoots.length;
+  const base = summaryMap[rootPath];
+  if (subRoots.length === 0) {
+    return { summary: base, subSpaceCount: 0, compositeCount };
+  }
+
+  const allSummaries = [base, ...subRoots.map((r) => summaryMap[r])].filter(
+    (s): s is ProjectWikiSummary => Boolean(s),
+  );
+  if (allSummaries.length === 0) {
+    return { summary: undefined, subSpaceCount, compositeCount };
+  }
+
+  const generatingItem = allSummaries.find((s) => Boolean(s.generating));
+  let total = 0;
+  let fresh = 0;
+  let stale = 0;
+  let unknown = 0;
+  let invalid = 0;
+  let anyInitialized = false;
+  let latestUpdatedAt: string | null = null;
+  let planMissing = 0;
+  let planStale = 0;
+  let planDrifted = 0;
+  let hasPlan = false;
+
+  for (const s of allSummaries) {
+    if (s.initialized) anyInitialized = true;
+    total += s.counts.total;
+    fresh += s.counts.fresh;
+    stale += s.counts.stale;
+    unknown += s.counts.unknown;
+    invalid += s.counts.invalid;
+    if (s.updatedAt && (!latestUpdatedAt || s.updatedAt > latestUpdatedAt)) {
+      latestUpdatedAt = s.updatedAt;
+    }
+    if (s.plan) {
+      hasPlan = true;
+      planMissing += s.plan.missing;
+      planStale += s.plan.stale;
+      planDrifted += s.plan.drifted;
+    }
+  }
+
+  const aggregated: ProjectWikiSummary = {
+    rootPath,
+    exists: allSummaries.some((s) => s.exists),
+    initialized: anyInitialized,
+    counts: { total, fresh, stale, unknown, invalid },
+    plan: hasPlan
+      ? {
+          missing: planMissing,
+          stale: planStale,
+          drifted: planDrifted,
+        }
+      : null,
+    updatedAt: latestUpdatedAt,
+    generating: Boolean(generatingItem),
+    generatingLanguage: generatingItem?.generatingLanguage ?? null,
+    generatingStage: generatingItem?.generatingStage,
+    generatingCompleted: generatingItem?.generatingCompleted ?? 0,
+    generatingTotal: generatingItem?.generatingTotal ?? 0,
+    error: base?.error ?? null,
+  };
+
+  return { summary: aggregated, subSpaceCount, compositeCount };
 }
 
 type FilterMode = "all" | "generated" | "ungenerated";
@@ -62,17 +191,23 @@ function ProjectMetaRegistrar({
 function ProjectCard({
   project,
   summary,
+  subSpaceCount,
+  compositeCount,
   viewMode,
   compact,
   theme,
   onPress,
+  onRemoveCustom,
 }: {
   project: ProjectMeta;
   summary: ProjectWikiSummary | undefined;
+  subSpaceCount: number;
+  compositeCount: number;
   viewMode: ViewMode;
   compact: boolean;
   theme: PluginTheme;
   onPress(): void;
+  onRemoveCustom?(): void;
 }) {
   const total = summary?.counts.total ?? 0;
   const generating = Boolean(summary?.generating);
@@ -168,18 +303,81 @@ function ProjectCard({
         </View>
 
         <View style={{ flex: 1, gap: 4 }}>
-          <Text
-            numberOfLines={1}
+          <View
             style={{
-              fontSize: 15,
-              fontWeight: "600",
-              color: theme.colors.foreground,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
             }}
           >
-            {project.displayName}
-          </Text>
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                fontSize: 15,
+                fontWeight: "600",
+                color: theme.colors.foreground,
+              }}
+            >
+              {project.displayName}
+            </Text>
+            {project.isCustom && (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                }}
+              >
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1.5,
+                    borderRadius: 5,
+                    backgroundColor: theme.colors.surface2,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 10,
+                      color: theme.colors.foregroundMuted,
+                    }}
+                  >
+                    自定义
+                  </Text>
+                </View>
+                {onRemoveCustom && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`从大厅移除 ${project.displayName}`}
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      onRemoveCustom();
+                    }}
+                    style={{ padding: 3 }}
+                  >
+                    <Icon
+                      name="X"
+                      size={12}
+                      color={theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                )}
+              </View>
+            )}
+          </View>
 
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 8,
+            }}
+          >
             {initialized ? (
               <>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -231,8 +429,37 @@ function ProjectCard({
                   color: theme.colors.foregroundMuted,
                 }}
               >
-                点击初始化并生成项目 Wiki
+                点击初始化或扫描子目录 Wiki
               </Text>
+            )}
+            {(subSpaceCount > 0 || compositeCount > 0) && (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 3,
+                  paddingHorizontal: 6,
+                  paddingVertical: 1.5,
+                  borderRadius: 5,
+                  backgroundColor: theme.colors.surface2,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                }}
+              >
+                <Icon
+                  name={compositeCount > 0 ? "Layers" : "GitBranch"}
+                  size={10}
+                  color={theme.colors.accent}
+                />
+                <Text
+                  style={{
+                    fontSize: 10.5,
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  含 {Math.max(subSpaceCount, compositeCount)} 个子空间
+                </Text>
+              </View>
             )}
           </View>
         </View>
@@ -310,6 +537,9 @@ export function WikiLobby({
   const queryClient = useQueryClient();
   const projectRefs = useProjects({ hosts: [hostId], orderBy: "displayName" });
   const fetchSummaries = useRpc(wikiProjectsSummaryRpc);
+  const fetchRegistry = useRpc(wikiRegistryGetRpc);
+  const upsertCustomProjects = useRpc(wikiCustomProjectsUpsertRpc);
+  const removeCustomProject = useRpc(wikiCustomProjectsRemoveRpc);
   const installRwiki = useRpc(wikiInstallRwikiRpc);
 
   const [metaMap, setMetaMap] = useState<Record<string, ProjectMeta>>({});
@@ -317,6 +547,17 @@ export function WikiLobby({
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [customPathsInput, setCustomPathsInput] = useState("");
+  const [customNameInput, setCustomNameInput] = useState("");
+
+  const registryQuery = useQuery({
+    queryKey: ["repowiki", "registry"],
+    queryFn: () => fetchRegistry({}),
+    staleTime: 5_000,
+  });
+
+  const registry = registryQuery.data;
 
   const handleReportMeta = useCallback((meta: ProjectMeta) => {
     setMetaMap((prev) => {
@@ -339,17 +580,99 @@ export function WikiLobby({
     for (const ref of projectRefs) {
       if (!activeKeys.has(ref.key)) continue;
       const meta = metaMap[ref.key];
-      if (!meta || seenRoots.has(meta.rootPath)) continue;
-      seenRoots.add(meta.rootPath);
+      if (!meta) continue;
+      const norm = normalizePathKey(meta.rootPath);
+      if (seenRoots.has(norm)) continue;
+      seenRoots.add(norm);
       list.push(meta);
     }
+    for (const cp of registry?.customProjects ?? []) {
+      const norm = normalizePathKey(cp.rootPath);
+      if (seenRoots.has(norm)) continue;
+      seenRoots.add(norm);
+      list.push({
+        key: `custom:${cp.id}`,
+        rootPath: cp.rootPath,
+        displayName: cp.name,
+        isCustom: true,
+        customId: cp.id,
+      });
+    }
     return list;
-  }, [projectRefs, metaMap]);
+  }, [projectRefs, metaMap, registry?.customProjects]);
 
-  const sortedRoots = useMemo(
-    () => projects.map((p) => p.rootPath).sort(),
-    [projects],
-  );
+  const sortedRoots = useMemo(() => {
+    const rootSet = new Set<string>();
+    for (const p of projects) {
+      rootSet.add(p.rootPath);
+      const spaces = getSpacesForProject(registry?.projectSpaces, p.rootPath);
+      for (const sub of collectProjectSubRoots(p.rootPath, spaces)) {
+        rootSet.add(sub);
+      }
+    }
+    return [...rootSet].sort();
+  }, [projects, registry?.projectSpaces]);
+
+  const addCustomProjectsMutation = useMutation({
+    mutationFn: () => {
+      const lines = customPathsInput
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const trimmedName = customNameInput.trim();
+      return upsertCustomProjects({
+        projects: lines.map((p) => ({
+          rootPath: p,
+          name: lines.length === 1 && trimmedName ? trimmedName : undefined,
+        })),
+      });
+    },
+    onSuccess: async (res) => {
+      if (res.ok && res.added.length > 0) {
+        toast.show(`已添加 ${res.added.length} 个项目到大厅`, {
+          variant: "success",
+        });
+        setCustomPathsInput("");
+        setCustomNameInput("");
+        setAddProjectOpen(false);
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "registry"],
+        });
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "lobby-summaries"],
+        });
+      } else {
+        toast.error(
+          res.errors.length > 0 ? res.errors.join("；") : "添加项目目录失败",
+        );
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const removeCustomProjectMutation = useMutation({
+    mutationFn: (id: string) => removeCustomProject({ id }),
+    onSuccess: async (res) => {
+      if (res.ok) {
+        toast.show("已从大厅移除自定义项目（本地文件不受影响）", {
+          variant: "success",
+        });
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "registry"],
+        });
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "lobby-summaries"],
+        });
+      } else {
+        toast.error("移除自定义项目失败");
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
 
   const summariesQuery = useQuery({
     queryKey: ["repowiki", "lobby-summaries", sortedRoots],
@@ -368,7 +691,7 @@ export function WikiLobby({
   });
 
   const installMutation = useMutation({
-    mutationFn: () => installRwiki({ method: "auto" }),
+    mutationFn: () => installRwiki({ method: "release" }),
     onSuccess: async (res) => {
       if (res.ok) {
         toast.show(res.message, { variant: "success" });
@@ -403,8 +726,24 @@ export function WikiLobby({
 
   const summaryMap = summariesQuery.data?.summaries ?? {};
 
+  const projectAggMap = useMemo(() => {
+    const map: Record<
+      string,
+      {
+        summary: ProjectWikiSummary | undefined;
+        subSpaceCount: number;
+        compositeCount: number;
+      }
+    > = {};
+    for (const p of projects) {
+      const spaces = getSpacesForProject(registry?.projectSpaces, p.rootPath);
+      map[p.rootPath] = aggregateProjectSummary(p.rootPath, summaryMap, spaces);
+    }
+    return map;
+  }, [projects, summaryMap, registry?.projectSpaces]);
+
   const isGenerated = (rootPath: string) => {
-    const s = summaryMap[rootPath];
+    const s = projectAggMap[rootPath]?.summary;
     return Boolean(s?.initialized && (s.counts?.total ?? 0) > 0);
   };
 
@@ -416,7 +755,7 @@ export function WikiLobby({
       else ungenerated++;
     }
     return { all: projects.length, generated, ungenerated };
-  }, [projects, summaryMap]);
+  }, [projects, projectAggMap]);
 
   const filteredProjects = useMemo(() => {
     const q = searchText.trim().toLowerCase();
@@ -435,22 +774,24 @@ export function WikiLobby({
         return true;
       })
       .sort((a, b) => {
+        const aAgg = projectAggMap[a.rootPath]?.summary;
+        const bAgg = projectAggMap[b.rootPath]?.summary;
         const aHasWiki =
           isGenerated(a.rootPath) ||
-          Boolean(summaryMap[a.rootPath]?.initialized) ||
-          Boolean(summaryMap[a.rootPath]?.generating)
+          Boolean(aAgg?.initialized) ||
+          Boolean(aAgg?.generating)
             ? 0
             : 1;
         const bHasWiki =
           isGenerated(b.rootPath) ||
-          Boolean(summaryMap[b.rootPath]?.initialized) ||
-          Boolean(summaryMap[b.rootPath]?.generating)
+          Boolean(bAgg?.initialized) ||
+          Boolean(bAgg?.generating)
             ? 0
             : 1;
         if (aHasWiki !== bHasWiki) return aHasWiki - bHasWiki;
         return a.displayName.localeCompare(b.displayName);
       });
-  }, [projects, summaryMap, filterMode, searchText]);
+  }, [projects, projectAggMap, filterMode, searchText]);
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -546,6 +887,36 @@ export function WikiLobby({
             </Pressable>
           )}
         </View>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="添加项目目录"
+          onPress={() => setAddProjectOpen(true)}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            height: 32,
+            paddingHorizontal: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.accent,
+            backgroundColor: theme.colors.surface1,
+          }}
+        >
+          <Icon name="FolderPlus" size={14} color={theme.colors.accent} />
+          {!compact && (
+            <Text
+              style={{
+                fontSize: 12,
+                fontWeight: "600",
+                color: theme.colors.accent,
+              }}
+            >
+              添加项目目录
+            </Text>
+          )}
+        </Pressable>
 
         <Pressable
           accessibilityRole="button"
@@ -667,7 +1038,7 @@ export function WikiLobby({
                 </Text>
               </View>
               <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-                点击下方按钮将自动下载官方最新 Release 并校验 SHA-256（失败时自动回退 go install）。
+                点击下方按钮将从 GitHub Releases 下载对应平台预编译包，并严格校验 checksums.txt 的 SHA-256（缺失或不匹配时自动中止；如需从 Go 源码安装，请前往「Provider 设置」单独确认）。
               </Text>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 <Pressable
@@ -876,22 +1247,183 @@ export function WikiLobby({
               gap: 14,
             }}
           >
-            {filteredProjects.map((project) => (
-              <ProjectCard
-                key={project.key}
-                project={project}
-                summary={summaryMap[project.rootPath]}
-                viewMode={viewMode}
-                compact={compact}
-                theme={theme}
-                onPress={() =>
-                  onSelectProject(project.rootPath, project.displayName)
-                }
-              />
-            ))}
+            {filteredProjects.map((project) => {
+              const agg = projectAggMap[project.rootPath];
+              return (
+                <ProjectCard
+                  key={project.key}
+                  project={project}
+                  summary={agg?.summary}
+                  subSpaceCount={agg?.subSpaceCount ?? 0}
+                  compositeCount={agg?.compositeCount ?? 0}
+                  viewMode={viewMode}
+                  compact={compact}
+                  theme={theme}
+                  onPress={() =>
+                    onSelectProject(project.rootPath, project.displayName)
+                  }
+                  onRemoveCustom={
+                    project.isCustom && project.customId
+                      ? () =>
+                          removeCustomProjectMutation.mutate(project.customId!)
+                      : undefined
+                  }
+                />
+              );
+            })}
           </View>
         )}
       </ScrollView>
+
+      {/* Add Custom Top-Level Project Modal */}
+      <Modal
+        title="添加项目目录"
+        open={addProjectOpen}
+        onOpenChange={setAddProjectOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            <Text
+              style={{
+                fontSize: 12.5,
+                color: theme.colors.foregroundMuted,
+                lineHeight: 18,
+              }}
+            >
+              可将尚未在 Paseo 中打开的本机项目目录添加到大厅。进入项目后，可进一步扫描内部多个 Git 仓库或组合成大 Wiki。
+            </Text>
+
+            <View style={{ gap: 6 }}>
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                项目目录路径（每行一个绝对路径）
+              </Text>
+              <TextInput
+                value={customPathsInput}
+                onChangeText={setCustomPathsInput}
+                multiline
+                placeholder={"/Users/you/projects/LumenCortex\n/Users/you/projects/another-app"}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  minHeight: 76,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  color: theme.colors.foreground,
+                  fontSize: 12.5,
+                  fontFamily: "monospace",
+                  textAlignVertical: "top",
+                }}
+              />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                自定义显示名称（可选，仅单路径生效）
+              </Text>
+              <TextInput
+                value={customNameInput}
+                onChangeText={setCustomNameInput}
+                placeholder="留空则默认使用目录名"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  height: 36,
+                  paddingHorizontal: 10,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  color: theme.colors.foreground,
+                  fontSize: 12.5,
+                }}
+              />
+            </View>
+
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "flex-end",
+                gap: 8,
+                paddingTop: 4,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="取消"
+                onPress={() => setAddProjectOpen(false)}
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                }}
+              >
+                <Text
+                  style={{ fontSize: 12.5, color: theme.colors.foreground }}
+                >
+                  取消
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="确认添加项目"
+                disabled={
+                  addCustomProjectsMutation.isPending ||
+                  !customPathsInput.trim()
+                }
+                onPress={() => addCustomProjectsMutation.mutate()}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  backgroundColor: theme.colors.accent,
+                  opacity:
+                    addCustomProjectsMutation.isPending ||
+                    !customPathsInput.trim()
+                      ? 0.5
+                      : 1,
+                }}
+              >
+                <Icon
+                  name={
+                    addCustomProjectsMutation.isPending ? "Loader" : "Plus"
+                  }
+                  size={13}
+                  color={theme.colors.accentForeground}
+                />
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  {addCustomProjectsMutation.isPending ? "添加中..." : "确认添加"}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }

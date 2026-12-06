@@ -15,9 +15,90 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  type ProjectSpacesConfig,
   type ProjectWikiSummary,
   wikiProjectsSummaryRpc,
+  wikiRegistryGetRpc,
 } from "../shared/rpc";
+
+function normalizeRootKey(p: string): string {
+  const t = p.trim();
+  return t.length > 1 ? t.replace(/[\\/]+$/, "") : t;
+}
+
+function getSpacesForRoot(
+  projectSpaces: Record<string, ProjectSpacesConfig> | undefined,
+  rootPath: string,
+): ProjectSpacesConfig | undefined {
+  if (!projectSpaces) return undefined;
+  if (projectSpaces[rootPath]) return projectSpaces[rootPath];
+  const norm = normalizeRootKey(rootPath);
+  for (const [k, v] of Object.entries(projectSpaces)) {
+    if (normalizeRootKey(k) === norm) return v;
+  }
+  return undefined;
+}
+
+function resolveSidebarSummary(
+  rootPath: string,
+  summaryMap: Record<string, ProjectWikiSummary>,
+  spaces?: ProjectSpacesConfig,
+): ProjectWikiSummary | undefined {
+  const roots = [rootPath];
+  const seen = new Set<string>([normalizeRootKey(rootPath)]);
+  if (spaces) {
+    for (const c of spaces.composites) {
+      const n = normalizeRootKey(c.rootPath);
+      if (!seen.has(n)) {
+        seen.add(n);
+        roots.push(c.rootPath);
+      }
+    }
+    for (const f of spaces.folders) {
+      const n = normalizeRootKey(f.path);
+      if (!seen.has(n)) {
+        seen.add(n);
+        roots.push(f.path);
+      }
+    }
+  }
+  const items = roots
+    .map((r) => summaryMap[r])
+    .filter((s): s is ProjectWikiSummary => Boolean(s));
+  if (items.length === 0) return undefined;
+  if (items.length === 1) return items[0];
+  const gen = items.find((s) => Boolean(s.generating));
+  let total = 0;
+  let fresh = 0;
+  let stale = 0;
+  let unknown = 0;
+  let invalid = 0;
+  let initialized = false;
+  let exists = false;
+  for (const s of items) {
+    if (s.exists) exists = true;
+    if (s.initialized) initialized = true;
+    total += s.counts.total;
+    fresh += s.counts.fresh;
+    stale += s.counts.stale;
+    unknown += s.counts.unknown;
+    invalid += s.counts.invalid;
+  }
+  return {
+    rootPath,
+    exists,
+    initialized,
+    counts: { total, fresh, stale, unknown, invalid },
+    plan: null,
+    updatedAt: null,
+    error: items[0].error ?? null,
+    generating: Boolean(gen),
+    generatingLanguage: gen?.generatingLanguage ?? null,
+    generatingStage: gen?.generatingStage,
+    generatingCompleted: gen?.generatingCompleted ?? 0,
+    generatingTotal: gen?.generatingTotal ?? 0,
+  };
+}
 
 function indicatorColor(indicator: string, theme: PluginTheme): string {
   switch (indicator) {
@@ -98,6 +179,7 @@ function SidebarProjectGroup({
   navigation,
   dismiss,
   summaryMap,
+  projectSpaces,
   openScreen,
 }: {
   projectRef: ProjectRef;
@@ -106,6 +188,7 @@ function SidebarProjectGroup({
   navigation: PluginSidebarViewProps["navigation"];
   dismiss(): void;
   summaryMap: Record<string, ProjectWikiSummary>;
+  projectSpaces: Record<string, ProjectSpacesConfig> | undefined;
   openScreen(input: PluginOpenScreenInput): void;
 }) {
   const project = useProject(projectRef);
@@ -117,7 +200,8 @@ function SidebarProjectGroup({
 
   if (!project) return null;
 
-  const summary = summaryMap[project.rootPath];
+  const spaces = getSpacesForRoot(projectSpaces, project.rootPath);
+  const summary = resolveSidebarSummary(project.rootPath, summaryMap, spaces);
   const generating = Boolean(summary?.generating);
   const initialized = Boolean(summary?.initialized);
   const wikiIconColor = generating
@@ -286,11 +370,33 @@ export function createProjectsWikiSidebarView(
     const projectRefs = useProjects({ orderBy: "displayName" });
     const [knownRoots, setKnownRoots] = useState<string[]>([]);
     const fetchSummaries = useRpc(wikiProjectsSummaryRpc);
+    const fetchRegistry = useRpc(wikiRegistryGetRpc);
 
-    const sortedRoots = useMemo(
-      () => [...new Set(knownRoots)].sort(),
-      [knownRoots],
-    );
+    const registryQuery = useQuery({
+      queryKey: ["repowiki", "registry"],
+      queryFn: () => fetchRegistry({}),
+      staleTime: 5_000,
+    });
+    const registry = registryQuery.data;
+
+    const customProjects = useMemo(() => {
+      const paseoNorms = new Set(knownRoots.map(normalizeRootKey));
+      return (registry?.customProjects ?? []).filter(
+        (cp) => !paseoNorms.has(normalizeRootKey(cp.rootPath)),
+      );
+    }, [knownRoots, registry?.customProjects]);
+
+    const sortedRoots = useMemo(() => {
+      const set = new Set<string>(knownRoots);
+      for (const cp of registry?.customProjects ?? []) {
+        set.add(cp.rootPath);
+      }
+      for (const spaces of Object.values(registry?.projectSpaces ?? {})) {
+        for (const c of spaces.composites) set.add(c.rootPath);
+        for (const f of spaces.folders) set.add(f.path);
+      }
+      return [...set].sort();
+    }, [knownRoots, registry]);
 
     const summariesQuery = useQuery({
       queryKey: ["repowiki", "summaries", sortedRoots],
@@ -326,25 +432,164 @@ export function createProjectsWikiSidebarView(
           style={{ flex: 1 }}
           contentContainerStyle={{ paddingHorizontal: 6, paddingVertical: 8 }}
         >
-          {projectRefs.length === 0 ? (
+          {projectRefs.length === 0 && customProjects.length === 0 ? (
             <View style={{ padding: 16, gap: 6 }}>
               <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
                 暂无项目
               </Text>
             </View>
           ) : (
-            projectRefs.map((projectRef) => (
-              <SidebarProjectGroup
-                key={projectRef.key}
-                projectRef={projectRef}
-                activeWorkspaceKey={active.workspace?.key ?? null}
-                theme={theme}
-                navigation={navigation}
-                dismiss={dismiss}
-                summaryMap={summaryMap}
-                openScreen={openScreen}
-              />
-            ))
+            <>
+              {projectRefs.map((projectRef) => (
+                <SidebarProjectGroup
+                  key={projectRef.key}
+                  projectRef={projectRef}
+                  activeWorkspaceKey={active.workspace?.key ?? null}
+                  theme={theme}
+                  navigation={navigation}
+                  dismiss={dismiss}
+                  summaryMap={summaryMap}
+                  projectSpaces={registry?.projectSpaces}
+                  openScreen={openScreen}
+                />
+              ))}
+
+              {customProjects.length > 0 && (
+                <View style={{ marginTop: 8, gap: 2 }}>
+                  <Text
+                    style={{
+                      paddingHorizontal: 10,
+                      paddingVertical: 4,
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color: theme.colors.foregroundMuted,
+                    }}
+                  >
+                    自定义 Wiki 项目
+                  </Text>
+                  {customProjects.map((cp) => {
+                    const spaces = getSpacesForRoot(
+                      registry?.projectSpaces,
+                      cp.rootPath,
+                    );
+                    const summary = resolveSidebarSummary(
+                      cp.rootPath,
+                      summaryMap,
+                      spaces,
+                    );
+                    const generating = Boolean(summary?.generating);
+                    const initialized = Boolean(summary?.initialized);
+                    const iconColor = generating
+                      ? theme.colors.accent
+                      : !initialized
+                        ? theme.colors.foregroundMuted
+                        : summary!.counts.invalid > 0
+                          ? theme.colors.statusDanger
+                          : summary!.counts.stale > 0
+                            ? theme.colors.statusWarning
+                            : theme.colors.statusSuccess;
+
+                    return (
+                      <Pressable
+                        key={cp.id}
+                        accessibilityRole="button"
+                        accessibilityLabel={`打开 ${cp.name} 项目 Wiki`}
+                        onPress={() => {
+                          openScreen({
+                            screenId: "wiki",
+                            params: {
+                              rootPath: cp.rootPath,
+                              projectName: cp.name,
+                            },
+                          });
+                          dismiss();
+                        }}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: 7,
+                          gap: 6,
+                        }}
+                      >
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 6,
+                            flex: 1,
+                          }}
+                        >
+                          <Icon
+                            name="Folder"
+                            size={14}
+                            color={theme.colors.foregroundMuted}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              flex: 1,
+                              fontSize: 13,
+                              fontWeight: "500",
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {cp.name}
+                          </Text>
+                        </View>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 3,
+                            paddingHorizontal: 5,
+                            paddingVertical: 2,
+                            borderRadius: 6,
+                            backgroundColor:
+                              generating || initialized
+                                ? theme.colors.surface2
+                                : "transparent",
+                          }}
+                        >
+                          <Icon
+                            name={generating ? "Loader" : "BookOpen"}
+                            size={12}
+                            color={iconColor}
+                          />
+                          {generating ? (
+                            <Text
+                              style={{
+                                fontSize: 10,
+                                fontWeight: "600",
+                                color: iconColor,
+                              }}
+                            >
+                              {(summary?.generatingTotal ?? 0) > 0
+                                ? `${summary?.generatingCompleted ?? 0}/${summary?.generatingTotal}`
+                                : "生成中"}
+                            </Text>
+                          ) : (
+                            initialized && (
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: "600",
+                                  color: iconColor,
+                                }}
+                              >
+                                {summary!.counts.total}
+                              </Text>
+                            )
+                          )}
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </>
           )}
         </ScrollView>
 

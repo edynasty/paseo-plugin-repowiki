@@ -343,18 +343,34 @@ export const wikiConfigSyncRpc = defineRpc({
   }),
 });
 
+export const wikiExportResultItemSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  entryPrefix: z.string().default(""),
+  targetDir: z.string(),
+  ok: z.boolean(),
+  entries: z.number().int().default(0),
+  message: z.string(),
+});
+
+export type WikiExportResultItem = z.infer<typeof wikiExportResultItemSchema>;
+
 export const wikiExportRpc = defineRpc({
   name: "repowiki.export",
   input: z.object({
     rootPath: z.string(),
     language: z.string().optional(),
     targetDir: z.string().optional(),
-    format: z.enum(["markdown", "json"]).default("markdown"),
+    format: z.enum(["markdown", "json"]).optional(),
+    splitByLanguage: z.boolean().optional(),
+    mode: z.enum(["whole", "modules"]).default("whole"),
+    moduleRuleIds: z.array(z.string()).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     targetDir: z.string(),
     message: z.string(),
+    results: z.array(wikiExportResultItemSchema).optional(),
   }),
 });
 
@@ -376,7 +392,7 @@ export const wikiHooksToggleRpc = defineRpc({
 export const wikiInstallRwikiRpc = defineRpc({
   name: "repowiki.install-rwiki",
   input: z.object({
-    method: z.enum(["auto", "release", "go"]).default("auto"),
+    method: z.enum(["release", "go"]).default("release"),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -421,5 +437,240 @@ export const wikiPaseoProvidersRpc = defineRpc({
   output: z.object({
     providers: z.array(paseoProviderEntrySchema),
     error: z.string().nullable(),
+  }),
+});
+
+// ---------------------------------------------------------------------------
+// Project-scoped Wiki Workspaces, Git Scanner, Composite Wikis & Export Rules
+// ---------------------------------------------------------------------------
+
+export const customProjectEntrySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  rootPath: z.string(),
+  addedAt: z.string(),
+});
+export type CustomProjectEntry = z.infer<typeof customProjectEntrySchema>;
+
+export const projectSpaceFolderSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  path: z.string(),
+  isGitRepo: z.boolean(),
+  relativePath: z.string().optional(),
+  addedAt: z.string(),
+});
+export type ProjectSpaceFolder = z.infer<typeof projectSpaceFolderSchema>;
+
+export const compositeMemberSchema = z.object({
+  id: z.string(),
+  moduleName: z.string(),
+  sourcePath: z.string(),
+  isGitRepo: z.boolean().default(false),
+  enabled: z.boolean().default(true),
+  exportDir: z.string().optional(),
+});
+export type CompositeMember = z.infer<typeof compositeMemberSchema>;
+
+export const compositeSpaceSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  mode: z.enum(["shared-parent", "composite-mirror"]),
+  rootPath: z.string(),
+  sharedParentRoot: z.string().optional(),
+  members: z.array(compositeMemberSchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type CompositeSpace = z.infer<typeof compositeSpaceSchema>;
+
+export const projectSpacesConfigSchema = z.object({
+  folders: z.array(projectSpaceFolderSchema).default([]),
+  composites: z.array(compositeSpaceSchema).default([]),
+  lastActiveRootPath: z.string().optional(),
+});
+export type ProjectSpacesConfig = z.infer<typeof projectSpacesConfigSchema>;
+
+export const moduleExportRuleSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  entryPrefix: z.string().default(""),
+  targetDir: z.string(),
+  enabled: z.boolean().default(true),
+});
+export type ModuleExportRule = z.infer<typeof moduleExportRuleSchema>;
+
+export const spaceExportConfigSchema = z.object({
+  defaultDir: z.string().default("docs/wiki"),
+  format: z.enum(["markdown", "json"]).default("markdown"),
+  splitByLanguage: z.boolean().default(false),
+  moduleExports: z.array(moduleExportRuleSchema).default([]),
+});
+export type SpaceExportConfig = z.infer<typeof spaceExportConfigSchema>;
+
+export const scannedDirectorySchema = z.object({
+  path: z.string(),
+  name: z.string(),
+  relativePath: z.string(),
+  scanRoot: z.string(),
+  isGitRepo: z.boolean(),
+  branch: z.string().default(""),
+  hasRwiki: z.boolean().default(false),
+  depth: z.number().int().default(0),
+});
+export type ScannedDirectory = z.infer<typeof scannedDirectorySchema>;
+
+export const wikiRegistryGetRpc = defineRpc({
+  name: "repowiki.registry-get",
+  input: z.object({}),
+  output: z.object({
+    customProjects: z.array(customProjectEntrySchema),
+    projectSpaces: z.record(z.string(), projectSpacesConfigSchema),
+    exportConfigs: z.record(z.string(), spaceExportConfigSchema),
+  }),
+});
+
+export const wikiCustomProjectsUpsertRpc = defineRpc({
+  name: "repowiki.custom-projects-upsert",
+  input: z.object({
+    projects: z.array(
+      z.object({
+        rootPath: z.string(),
+        name: z.string().optional(),
+      }),
+    ),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    added: z.array(customProjectEntrySchema),
+    errors: z.array(z.string()),
+    customProjects: z.array(customProjectEntrySchema),
+  }),
+});
+
+export const wikiCustomProjectsRemoveRpc = defineRpc({
+  name: "repowiki.custom-projects-remove",
+  input: z.object({
+    id: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    customProjects: z.array(customProjectEntrySchema),
+  }),
+});
+
+export const wikiScanDirectoriesRpc = defineRpc({
+  name: "repowiki.scan-directories",
+  input: z.object({
+    paths: z.array(z.string()),
+    maxDepth: z.number().int().min(1).max(5).default(3),
+    includeNonGitDirectChildren: z.boolean().default(true),
+  }),
+  output: z.object({
+    items: z.array(scannedDirectorySchema),
+    errors: z.array(z.string()),
+  }),
+});
+
+export const wikiProjectSpacesUpsertFoldersRpc = defineRpc({
+  name: "repowiki.project-spaces-upsert-folders",
+  input: z.object({
+    projectRootPath: z.string(),
+    folders: z.array(
+      z.object({
+        path: z.string(),
+        name: z.string().optional(),
+      }),
+    ),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    errors: z.array(z.string()),
+    spaces: projectSpacesConfigSchema,
+  }),
+});
+
+export const wikiProjectSpacesRemoveFolderRpc = defineRpc({
+  name: "repowiki.project-spaces-remove-folder",
+  input: z.object({
+    projectRootPath: z.string(),
+    folderId: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    spaces: projectSpacesConfigSchema,
+  }),
+});
+
+export const wikiProjectSpacesUpsertCompositeRpc = defineRpc({
+  name: "repowiki.project-spaces-upsert-composite",
+  input: z.object({
+    projectRootPath: z.string(),
+    id: z.string().optional(),
+    name: z.string(),
+    forceMirror: z.boolean().optional(),
+    members: z.array(
+      z.object({
+        id: z.string().optional(),
+        moduleName: z.string(),
+        sourcePath: z.string(),
+        enabled: z.boolean().default(true),
+        exportDir: z.string().optional(),
+      }),
+    ),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().nullable(),
+    composite: compositeSpaceSchema.nullable(),
+    spaces: projectSpacesConfigSchema,
+  }),
+});
+
+export const wikiProjectSpacesRemoveCompositeRpc = defineRpc({
+  name: "repowiki.project-spaces-remove-composite",
+  input: z.object({
+    projectRootPath: z.string(),
+    compositeId: z.string(),
+    cleanupMirror: z.boolean().default(false),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    spaces: projectSpacesConfigSchema,
+  }),
+});
+
+export const wikiProjectSpacesSetActiveRpc = defineRpc({
+  name: "repowiki.project-spaces-set-active",
+  input: z.object({
+    projectRootPath: z.string(),
+    activeRootPath: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
+export const wikiExportConfigGetRpc = defineRpc({
+  name: "repowiki.export-config-get",
+  input: z.object({
+    rootPath: z.string(),
+  }),
+  output: z.object({
+    config: spaceExportConfigSchema,
+    resolvedDefaultDir: z.string(),
+  }),
+});
+
+export const wikiExportConfigSaveRpc = defineRpc({
+  name: "repowiki.export-config-save",
+  input: z.object({
+    rootPath: z.string(),
+    config: spaceExportConfigSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().nullable(),
+    config: spaceExportConfigSchema,
   }),
 });

@@ -16,18 +16,39 @@ import type {
   wikiCancelJobRpc,
   wikiConfigInspectRpc,
   wikiConfigSyncRpc,
+  wikiCustomProjectsRemoveRpc,
+  wikiCustomProjectsUpsertRpc,
+  wikiExportConfigGetRpc,
+  wikiExportConfigSaveRpc,
   wikiExportRpc,
   wikiHooksToggleRpc,
   wikiInstallRwikiRpc,
   wikiJobStatusRpc,
   wikiOverviewRpc,
   wikiPaseoProvidersRpc,
+  wikiProjectSpacesRemoveCompositeRpc,
+  wikiProjectSpacesRemoveFolderRpc,
+  wikiProjectSpacesSetActiveRpc,
+  wikiProjectSpacesUpsertCompositeRpc,
+  wikiProjectSpacesUpsertFoldersRpc,
   wikiProjectsSummaryRpc,
   wikiReadRpc,
+  wikiRegistryGetRpc,
   wikiRunActionRpc,
+  wikiScanDirectoriesRpc,
   wikiSearchRpc,
   wikiVerifyRpc,
 } from "../shared/rpc";
+import {
+  prepareCompositeForRun,
+  removeCompositeSpace,
+  upsertCompositeSpace,
+} from "./composite-workspace";
+import {
+  resolveExportTargetDir,
+  runWikiExport,
+  validateExportTargetDir,
+} from "./export-engine";
 import {
   getSecondaryLangWorkspaceDir,
   listAvailableLanguages,
@@ -46,6 +67,17 @@ import {
   syncSettingsToRwikiConfig,
   type WikiJobManager,
 } from "./rwiki";
+import {
+  getSpaceExportConfig,
+  readWorkspaceRegistry,
+  removeCustomProject,
+  removeProjectSpaceFolder,
+  saveSpaceExportConfig,
+  scanDirectories,
+  setProjectActiveSpace,
+  upsertCustomProjects,
+  upsertProjectSpaceFolders,
+} from "./workspace-registry";
 
 const EMPTY_COUNTS = {
   total: 0,
@@ -737,6 +769,7 @@ export function createHandlers(
         throw new Error(`rwiki binary not found (${bin.path})`);
       }
 
+      await prepareCompositeForRun(input.rootPath);
       const target = await resolveWikiTarget(input.rootPath, input.language);
       if (!target.initialized) {
         throw new Error(`当前语言 (${target.effectiveLanguage}) 尚未生成 Wiki`);
@@ -776,6 +809,11 @@ export function createHandlers(
       input: RpcInput<typeof wikiRunActionRpc>,
     ): Promise<RpcOutput<typeof wikiRunActionRpc>> {
       const settings = await readCurrentSettings(settingsHandle);
+      // Sync composite space config or incremental mirror before init/generate/update
+      const comp = await prepareCompositeForRun(input.rootPath, {
+        createConfigIfMissing: false,
+        defaultLanguage: input.language || settings.defaultLanguage,
+      });
       const target = await resolveWikiTarget(input.rootPath, input.language);
       const jobKey = makeJobKey(input.rootPath, target.effectiveLanguage);
 
@@ -787,13 +825,26 @@ export function createHandlers(
         );
       }
 
-      return jobManager.startAction(settings, {
+      const snap = await jobManager.startAction(settings, {
         ...input,
         language: target.effectiveLanguage,
         effectiveRoot: target.effectiveRoot,
         jobKey,
-        privateMode: target.isSecondary ? true : input.privateMode,
+        privateMode:
+          target.isSecondary || comp.composite?.mode === "composite-mirror"
+            ? true
+            : input.privateMode,
       });
+
+      // After `init` succeeds on a composite space, immediately write its `modules:` & `exclude:`
+      if (comp.isComposite && input.action === "init" && snap.status !== "failed") {
+        await prepareCompositeForRun(input.rootPath, {
+          syncMirrorIfInitialized: false,
+          createConfigIfMissing: false,
+        }).catch(() => {});
+      }
+
+      return snap;
     },
 
     async jobStatus(
@@ -1060,36 +1111,17 @@ export function createHandlers(
           message: `当前语言 (${target.effectiveLanguage}) 尚未生成 Wiki`,
         };
       }
-      const defaultExportDir = target.isSecondary
-        ? path.join(input.rootPath, ".rwiki", `export-${target.effectiveLanguage}`)
-        : path.join(input.rootPath, ".rwiki", "export");
-      const targetDir = input.targetDir?.trim() || defaultExportDir;
-      const res = await execRwiki(
-        bin.path,
-        [
-          "-C",
-          target.effectiveRoot,
-          "export",
-          "--to",
-          targetDir,
-          "--format",
-          input.format ?? "markdown",
-          "--force",
-        ],
-        { timeoutMs: 20_000, allowNonZero: true },
-      );
-      if (res.exitCode !== 0) {
-        return {
-          ok: false,
-          targetDir,
-          message: (res.stderr || res.stdout).trim() || "导出失败",
-        };
-      }
-      return {
-        ok: true,
-        targetDir,
-        message: `已导出到 ${targetDir}`,
-      };
+      return runWikiExport({
+        rwikiBinPath: bin.path,
+        rootPath: input.rootPath,
+        effectiveRoot: target.effectiveRoot,
+        effectiveLanguage: target.effectiveLanguage,
+        mode: input.mode ?? "whole",
+        targetDirOverride: input.targetDir,
+        formatOverride: input.format,
+        splitByLanguageOverride: input.splitByLanguage,
+        moduleRuleIds: input.moduleRuleIds,
+      });
     },
 
     async hooksToggle(
@@ -1175,7 +1207,7 @@ export function createHandlers(
     async installRwiki(
       input: RpcInput<typeof wikiInstallRwikiRpc>,
     ): Promise<RpcOutput<typeof wikiInstallRwikiRpc>> {
-      return installRwikiBinary(input.method ?? "auto");
+      return installRwikiBinary(input.method ?? "release");
     },
 
     async paseoProviders(
@@ -1252,6 +1284,136 @@ export function createHandlers(
           error: err instanceof Error ? err.message : String(err),
         };
       }
+    },
+
+    async registryGet(
+      _input: RpcInput<typeof wikiRegistryGetRpc>,
+    ): Promise<RpcOutput<typeof wikiRegistryGetRpc>> {
+      const reg = await readWorkspaceRegistry();
+      return {
+        customProjects: reg.customProjects,
+        projectSpaces: reg.projectSpaces,
+        exportConfigs: reg.exportConfigs,
+      };
+    },
+
+    async customProjectsUpsert(
+      input: RpcInput<typeof wikiCustomProjectsUpsertRpc>,
+    ): Promise<RpcOutput<typeof wikiCustomProjectsUpsertRpc>> {
+      const res = await upsertCustomProjects(input.projects);
+      return {
+        ok: res.errors.length === 0 || res.added.length > 0,
+        added: res.added,
+        errors: res.errors,
+        customProjects: res.customProjects,
+      };
+    },
+
+    async customProjectsRemove(
+      input: RpcInput<typeof wikiCustomProjectsRemoveRpc>,
+    ): Promise<RpcOutput<typeof wikiCustomProjectsRemoveRpc>> {
+      return removeCustomProject(input.id);
+    },
+
+    async scanDirectories(
+      input: RpcInput<typeof wikiScanDirectoriesRpc>,
+    ): Promise<RpcOutput<typeof wikiScanDirectoriesRpc>> {
+      return scanDirectories({
+        paths: input.paths,
+        maxDepth: input.maxDepth,
+        includeNonGitDirectChildren: input.includeNonGitDirectChildren,
+      });
+    },
+
+    async projectSpacesUpsertFolders(
+      input: RpcInput<typeof wikiProjectSpacesUpsertFoldersRpc>,
+    ): Promise<RpcOutput<typeof wikiProjectSpacesUpsertFoldersRpc>> {
+      const res = await upsertProjectSpaceFolders(
+        input.projectRootPath,
+        input.folders,
+      );
+      return {
+        ok: res.errors.length === 0,
+        errors: res.errors,
+        spaces: res.spaces,
+      };
+    },
+
+    async projectSpacesRemoveFolder(
+      input: RpcInput<typeof wikiProjectSpacesRemoveFolderRpc>,
+    ): Promise<RpcOutput<typeof wikiProjectSpacesRemoveFolderRpc>> {
+      const spaces = await removeProjectSpaceFolder(
+        input.projectRootPath,
+        input.folderId,
+      );
+      return { ok: true, spaces };
+    },
+
+    async projectSpacesUpsertComposite(
+      input: RpcInput<typeof wikiProjectSpacesUpsertCompositeRpc>,
+    ): Promise<RpcOutput<typeof wikiProjectSpacesUpsertCompositeRpc>> {
+      return upsertCompositeSpace(input);
+    },
+
+    async projectSpacesRemoveComposite(
+      input: RpcInput<typeof wikiProjectSpacesRemoveCompositeRpc>,
+    ): Promise<RpcOutput<typeof wikiProjectSpacesRemoveCompositeRpc>> {
+      const spaces = await removeCompositeSpace(input);
+      return { ok: true, spaces };
+    },
+
+    async projectSpacesSetActive(
+      input: RpcInput<typeof wikiProjectSpacesSetActiveRpc>,
+    ): Promise<RpcOutput<typeof wikiProjectSpacesSetActiveRpc>> {
+      await setProjectActiveSpace(input.projectRootPath, input.activeRootPath);
+      return { ok: true };
+    },
+
+    async exportConfigGet(
+      input: RpcInput<typeof wikiExportConfigGetRpc>,
+    ): Promise<RpcOutput<typeof wikiExportConfigGetRpc>> {
+      const config = await getSpaceExportConfig(input.rootPath);
+      const resolvedDefaultDir = resolveExportTargetDir(
+        input.rootPath,
+        config.defaultDir,
+      );
+      return { config, resolvedDefaultDir };
+    },
+
+    async exportConfigSave(
+      input: RpcInput<typeof wikiExportConfigSaveRpc>,
+    ): Promise<RpcOutput<typeof wikiExportConfigSaveRpc>> {
+      const resolvedDefault = resolveExportTargetDir(
+        input.rootPath,
+        input.config.defaultDir,
+      );
+      const err = await validateExportTargetDir(resolvedDefault, [input.rootPath]);
+      if (err) {
+        return {
+          ok: false,
+          error: err,
+          config: await getSpaceExportConfig(input.rootPath),
+        };
+      }
+      for (const rule of input.config.moduleExports ?? []) {
+        if (!rule.targetDir.trim()) continue;
+        const resolvedRuleDir = resolveExportTargetDir(
+          input.rootPath,
+          rule.targetDir,
+        );
+        const ruleErr = await validateExportTargetDir(resolvedRuleDir, [
+          input.rootPath,
+        ]);
+        if (ruleErr) {
+          return {
+            ok: false,
+            error: `模块「${rule.label || rule.entryPrefix}」: ${ruleErr}`,
+            config: await getSpaceExportConfig(input.rootPath),
+          };
+        }
+      }
+      const saved = await saveSpaceExportConfig(input.rootPath, input.config);
+      return { ok: true, error: null, config: saved };
     },
   };
 }

@@ -17,22 +17,31 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Pressable, Text, View } from "react-native";
 import {
+  type CompositeSpace,
+  type ProjectSpaceFolder,
+  type ProjectSpacesConfig,
   type WikiAction,
   type WikiCatalogEntry,
   type WikiProgressSnapshot,
   type WikiProgressTask,
   wikiCancelJobRpc,
-  wikiExportRpc,
+  wikiExportConfigGetRpc,
   wikiHooksToggleRpc,
   wikiInstallRwikiRpc,
   wikiJobStatusRpc,
   wikiOverviewRpc,
+  wikiProjectSpacesRemoveFolderRpc,
+  wikiProjectSpacesSetActiveRpc,
   wikiReadRpc,
+  wikiRegistryGetRpc,
   wikiRunActionRpc,
   wikiSearchRpc,
   wikiVerifyRpc,
 } from "../shared/rpc";
 import { type WikiLanguage, repowikiSettings } from "../shared/settings";
+import { CompositeSpaceModal } from "./CompositeSpaceModal";
+import { DirectoryScannerModal } from "./DirectoryScannerModal";
+import { ExportConfigModal } from "./ExportConfigModal";
 import { formatZhDateTime } from "./format";
 import { WikiLobby } from "./WikiLobby";
 import { WikiReader, WikiTabBar, type WikiTab } from "./WikiReader";
@@ -45,8 +54,28 @@ export interface WikiViewProps {
   initialRootPath?: string;
   initialProjectName?: string;
   initialEntryId?: string;
+  worktreePath?: string;
+  worktreeLabel?: string;
   lockedProject?: boolean;
   onOpenSettings(): void;
+}
+
+function normalizePath(p: string): string {
+  const trimmed = p.trim();
+  return trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, "") : trimmed;
+}
+
+function lookupProjectSpaces(
+  map: Record<string, ProjectSpacesConfig> | undefined,
+  projectRootPath: string,
+): ProjectSpacesConfig | undefined {
+  if (!map || !projectRootPath) return undefined;
+  if (map[projectRootPath]) return map[projectRootPath];
+  const norm = normalizePath(projectRootPath);
+  for (const [k, v] of Object.entries(map)) {
+    if (normalizePath(k) === norm) return v;
+  }
+  return undefined;
 }
 
 function PillToggle({
@@ -105,6 +134,8 @@ export function WikiView({
   initialRootPath,
   initialProjectName,
   initialEntryId,
+  worktreePath,
+  worktreeLabel,
   lockedProject,
   onOpenSettings,
 }: WikiViewProps) {
@@ -112,7 +143,11 @@ export function WikiView({
   const queryClient = useQueryClient();
   const settingsState = useSettings(repowikiSettings);
 
-  const [selectedRoot, setSelectedRoot] = useState(initialRootPath ?? "");
+  // Parent top-level project root (Lobby level) vs currently active Wiki Space root
+  const [projectRoot, setProjectRoot] = useState(initialRootPath ?? "");
+  const [selectedRoot, setSelectedRoot] = useState(
+    worktreePath || initialRootPath || "",
+  );
   const [selectedProjectName, setSelectedProjectName] = useState(
     initialProjectName ?? "",
   );
@@ -125,6 +160,15 @@ export function WikiView({
   const [submittedQuery, setSubmittedQuery] = useState("");
   const [moreActionsOpen, setMoreActionsOpen] = useState(false);
   const [logsModalOpen, setLogsModalOpen] = useState(false);
+  const [scannerModalOpen, setScannerModalOpen] = useState(false);
+  const [compositeModalOpen, setCompositeModalOpen] = useState(false);
+  const [editingComposite, setEditingComposite] =
+    useState<CompositeSpace | null>(null);
+  const [compositeDraftMembers, setCompositeDraftMembers] = useState<
+    Array<{ moduleName: string; sourcePath: string; isGitRepo: boolean }>
+  >([]);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const restoredProjectRef = useRef<string>("");
   const [mobileShowDetail, setMobileShowDetail] = useState(
     Boolean(initialEntryId),
   );
@@ -171,11 +215,17 @@ export function WikiView({
   // Sync external deep-link params (project row Wiki icon => Layer 2; footer "Repo Wiki" => Layer 1 Lobby)
   useEffect(() => {
     if (lockedProject) {
-      if (initialRootPath) setSelectedRoot(initialRootPath);
+      if (initialRootPath) {
+        setProjectRoot(initialRootPath);
+        setSelectedRoot(worktreePath || initialRootPath);
+        restoredProjectRef.current = worktreePath ? initialRootPath : "";
+      }
       if (initialProjectName) setSelectedProjectName(initialProjectName);
       return;
     }
-    setSelectedRoot(initialRootPath ?? "");
+    setProjectRoot(initialRootPath ?? "");
+    setSelectedRoot(worktreePath || initialRootPath || "");
+    restoredProjectRef.current = worktreePath ? initialRootPath ?? "" : "";
     setSelectedProjectName(initialProjectName ?? "");
     setSelectedLanguage("");
     setSelectedEntryId(initialEntryId ?? "");
@@ -186,7 +236,13 @@ export function WikiView({
     setSearchInput("");
     setMoreActionsOpen(false);
     setMobileShowDetail(Boolean(initialEntryId));
-  }, [lockedProject, initialRootPath, initialProjectName, initialEntryId]);
+  }, [
+    lockedProject,
+    initialRootPath,
+    initialProjectName,
+    initialEntryId,
+    worktreePath,
+  ]);
 
   const defaultSettingLanguage: WikiLanguage =
     settingsState.status === "ready"
@@ -200,9 +256,141 @@ export function WikiView({
   const runAction = useRpc(wikiRunActionRpc);
   const fetchJobStatus = useRpc(wikiJobStatusRpc);
   const cancelJob = useRpc(wikiCancelJobRpc);
-  const exportWiki = useRpc(wikiExportRpc);
   const toggleHooks = useRpc(wikiHooksToggleRpc);
   const installRwiki = useRpc(wikiInstallRwikiRpc);
+  const fetchRegistry = useRpc(wikiRegistryGetRpc);
+  const setActiveSpaceRpc = useRpc(wikiProjectSpacesSetActiveRpc);
+  const removeFolderRpc = useRpc(wikiProjectSpacesRemoveFolderRpc);
+  const fetchExportConfig = useRpc(wikiExportConfigGetRpc);
+
+  const registryQuery = useQuery({
+    queryKey: ["repowiki", "registry"],
+    queryFn: () => fetchRegistry({}),
+    enabled: Boolean(projectRoot),
+    staleTime: 5_000,
+  });
+
+  const spacesConfig = useMemo(
+    () => lookupProjectSpaces(registryQuery.data?.projectSpaces, projectRoot),
+    [registryQuery.data?.projectSpaces, projectRoot],
+  );
+
+  const projectFolders = spacesConfig?.folders ?? [];
+  const projectComposites = spacesConfig?.composites ?? [];
+
+  // Restore last active Wiki space for this project once per project entry (unless inside a worktree or deep link)
+  useEffect(() => {
+    if (
+      !projectRoot ||
+      worktreePath ||
+      initialEntryId ||
+      restoredProjectRef.current === projectRoot ||
+      !registryQuery.data
+    ) {
+      return;
+    }
+    restoredProjectRef.current = projectRoot;
+    const savedActive = spacesConfig?.lastActiveRootPath;
+    if (!savedActive) return;
+    const normSaved = normalizePath(savedActive);
+    const validRoots = new Set<string>([normalizePath(projectRoot)]);
+    for (const f of projectFolders) validRoots.add(normalizePath(f.path));
+    for (const c of projectComposites) {
+      validRoots.add(normalizePath(c.rootPath));
+    }
+    if (validRoots.has(normSaved) && normalizePath(selectedRoot) !== normSaved) {
+      setSelectedRoot(savedActive);
+    }
+  }, [
+    projectRoot,
+    worktreePath,
+    initialEntryId,
+    registryQuery.data,
+    spacesConfig?.lastActiveRootPath,
+    projectFolders,
+    projectComposites,
+    selectedRoot,
+  ]);
+
+  const exportConfigQuery = useQuery({
+    queryKey: ["repowiki", "export-config", selectedRoot],
+    queryFn: () => fetchExportConfig({ rootPath: selectedRoot }),
+    enabled: Boolean(selectedRoot),
+    staleTime: 10_000,
+  });
+
+  const handleSwitchSpace = useCallback(
+    (nextRoot: string) => {
+      if (!nextRoot || normalizePath(nextRoot) === normalizePath(selectedRoot)) {
+        return;
+      }
+      setSelectedRoot(nextRoot);
+      setSelectedLanguage("");
+      setSelectedEntryId("");
+      setOpenTabs([]);
+      setSubmittedQuery("");
+      setSearchInput("");
+      setMoreActionsOpen(false);
+      setMobileShowDetail(false);
+      pendingGenerateAfterInit.current = false;
+      if (projectRoot) {
+        void setActiveSpaceRpc({
+          projectRootPath: projectRoot,
+          activeRootPath: nextRoot,
+        }).catch(() => {});
+      }
+    },
+    [projectRoot, selectedRoot, setActiveSpaceRpc],
+  );
+
+  const removeFolderMutation = useMutation({
+    mutationFn: (folder: ProjectSpaceFolder) =>
+      removeFolderRpc({
+        projectRootPath: projectRoot,
+        folderId: folder.id,
+      }),
+    onSuccess: async (res, folder) => {
+      if (res.ok) {
+        toast.show(`已移除子空间「${folder.name}」（本地文件不受影响）`, {
+          variant: "success",
+        });
+        if (normalizePath(selectedRoot) === normalizePath(folder.path)) {
+          handleSwitchSpace(projectRoot);
+        }
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "registry"],
+        });
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "lobby-summaries"],
+        });
+      } else {
+        toast.error("移除子空间失败");
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const activeCompositeSpace = useMemo(() => {
+    const norm = normalizePath(selectedRoot);
+    return (
+      projectComposites.find((c) => normalizePath(c.rootPath) === norm) ?? null
+    );
+  }, [projectComposites, selectedRoot]);
+
+  const activeFolderSpace = useMemo(() => {
+    const norm = normalizePath(selectedRoot);
+    return projectFolders.find((f) => normalizePath(f.path) === norm) ?? null;
+  }, [projectFolders, selectedRoot]);
+
+  const rootClaimedByComposite = useMemo(() => {
+    const normProj = normalizePath(projectRoot);
+    return projectComposites.some(
+      (c) =>
+        c.mode === "shared-parent" && normalizePath(c.rootPath) === normProj,
+    );
+  }, [projectComposites, projectRoot]);
 
   const overviewQuery = useQuery({
     queryKey: ["repowiki", "overview", selectedRoot, selectedLanguage],
@@ -690,26 +878,14 @@ export function WikiView({
     },
   });
 
-  const exportMutation = useMutation({
-    mutationFn: () =>
-      exportWiki({
-        rootPath: selectedRoot,
-        language: activeLanguage,
-        format: "markdown",
-      }),
-    onSuccess: (res) => {
-      if (res.ok) {
-        toast.show(`已导出 Markdown 至 ${res.targetDir}`, {
-          variant: "success",
-        });
-      } else {
-        toast.error(res.message);
-      }
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : String(err));
-    },
-  });
+  const catalogPrefixes = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of allEntries) {
+      const seg = entry.id.split("/")[0]?.trim();
+      if (seg) set.add(seg);
+    }
+    return [...set].sort();
+  }, [allEntries]);
 
   const hooksMutation = useMutation({
     mutationFn: (enabled: boolean) =>
@@ -736,7 +912,7 @@ export function WikiView({
         );
         toast.show(res.message, { variant: "success" });
       } else {
-        toast.error(res.message);
+        toast.error("移除子空间失败");
       }
       void queryClient.invalidateQueries({
         queryKey: ["repowiki", "overview", selectedRoot],
@@ -748,14 +924,14 @@ export function WikiView({
   });
 
   const installMutation = useMutation({
-    mutationFn: () => installRwiki({ method: "auto" }),
+    mutationFn: () => installRwiki({ method: "release" }),
     onSuccess: async (res) => {
       if (res.ok) {
         toast.show(res.message, { variant: "success" });
         await queryClient.invalidateQueries({ queryKey: ["repowiki"] });
         await overviewQuery.refetch();
       } else {
-        toast.error(res.message);
+        toast.error("移除子空间失败");
       }
     },
     onError: (err) => {
@@ -807,14 +983,16 @@ export function WikiView({
   };
 
   // Layer 1: Repo Wiki Lobby (when no project is selected)
-  if (!selectedRoot && !lockedProject) {
+  if (!projectRoot && !lockedProject) {
     return (
       <WikiLobby
         theme={theme}
         compact={compact}
         hostId={hostId}
         onSelectProject={(rootPath, projectName) => {
+          setProjectRoot(rootPath);
           setSelectedRoot(rootPath);
+          restoredProjectRef.current = "";
           setSelectedProjectName(projectName);
           setSelectedLanguage("");
           setSelectedEntryId("");
@@ -830,7 +1008,32 @@ export function WikiView({
   }
 
   const displayProjectName =
-    overview?.projectName || selectedProjectName || "项目";
+    selectedProjectName || overview?.projectName || "项目";
+  const isWorktreeActive = Boolean(
+    worktreePath &&
+      normalizePath(selectedRoot) === normalizePath(worktreePath) &&
+      normalizePath(worktreePath) !== normalizePath(projectRoot),
+  );
+  const activeSpaceName = activeCompositeSpace
+    ? activeCompositeSpace.name
+    : activeFolderSpace
+      ? activeFolderSpace.name
+      : isWorktreeActive
+        ? worktreeLabel || "当前 Worktree"
+        : normalizePath(selectedRoot) === normalizePath(projectRoot)
+          ? displayProjectName
+          : selectedRoot.split(/[\\/]/).filter(Boolean).pop() ||
+            displayProjectName;
+  const isViewingSubSpace =
+    Boolean(activeCompositeSpace) ||
+    Boolean(activeFolderSpace) ||
+    isWorktreeActive ||
+    normalizePath(selectedRoot) !== normalizePath(projectRoot);
+  const savedExportConfig = exportConfigQuery.data?.config;
+  const savedExportDefaultDir = savedExportConfig?.defaultDir || "docs/wiki";
+  const savedModuleRuleCount = (savedExportConfig?.moduleExports ?? []).filter(
+    (r) => r.enabled,
+  ).length;
   const initialized = Boolean(overview?.initialized);
   const counts = overview?.counts ?? {
     total: 0,
@@ -1019,7 +1222,9 @@ export function WikiView({
               accessibilityRole="button"
               accessibilityLabel="返回 Repo Wiki 项目大厅"
               onPress={() => {
+                setProjectRoot("");
                 setSelectedRoot("");
+                restoredProjectRef.current = "";
                 setSelectedProjectName("");
                 setSelectedLanguage("");
                 setSelectedEntryId("");
@@ -1076,6 +1281,26 @@ export function WikiView({
           >
             {displayProjectName}
           </Text>
+          {isViewingSubSpace && activeSpaceName !== displayProjectName && (
+            <>
+              <Text
+                style={{ fontSize: 13, color: theme.colors.foregroundMuted }}
+              >
+                /
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: "500",
+                  color: theme.colors.accent,
+                  flexShrink: 1,
+                }}
+              >
+                {activeSpaceName}
+              </Text>
+            </>
+          )}
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -1304,6 +1529,474 @@ export function WikiView({
             </Pressable>
           )}
         </View>
+      </View>
+
+      {/* Project-Level Wiki Spaces Switcher Bar (Root / Worktree / Composites / Sub-Repos) */}
+      <View
+        style={{
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          paddingHorizontal: 12,
+          paddingVertical: 6,
+          gap: 6,
+        }}
+      >
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+          }}
+        >
+          {/* Active Paseo Git Worktree Space (auto-detected when workspace directory != project root) */}
+          {worktreePath &&
+            normalizePath(worktreePath) !== normalizePath(projectRoot) && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`切换到当前 Worktree Wiki：${worktreeLabel || "Worktree"}`}
+                onPress={() => handleSwitchSpace(worktreePath)}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 9,
+                  paddingVertical: 5,
+                  borderRadius: 7,
+                  borderWidth: 1,
+                  borderColor: isWorktreeActive
+                    ? theme.colors.accent
+                    : theme.colors.border,
+                  backgroundColor: isWorktreeActive
+                    ? theme.colors.surface2
+                    : theme.colors.surface0,
+                }}
+              >
+                <Icon
+                  name="GitBranch"
+                  size={12}
+                  color={
+                    isWorktreeActive
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted
+                  }
+                />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: isWorktreeActive ? "600" : "400",
+                    color: isWorktreeActive
+                      ? theme.colors.foreground
+                      : theme.colors.foregroundMuted,
+                    maxWidth: 160,
+                  }}
+                >
+                  Worktree · {worktreeLabel || "分支"}
+                </Text>
+              </Pressable>
+            )}
+
+          {/* Project Root Space (hidden if claimed by a shared-parent composite using the exact same root) */}
+          {!rootClaimedByComposite && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`切换到项目根目录 Wiki：${displayProjectName}`}
+              onPress={() => handleSwitchSpace(projectRoot)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: 7,
+                borderWidth: 1,
+                borderColor:
+                  normalizePath(selectedRoot) === normalizePath(projectRoot) &&
+                  !activeCompositeSpace
+                    ? theme.colors.accent
+                    : theme.colors.border,
+                backgroundColor:
+                  normalizePath(selectedRoot) === normalizePath(projectRoot) &&
+                  !activeCompositeSpace
+                    ? theme.colors.surface2
+                    : theme.colors.surface0,
+              }}
+            >
+              <Icon
+                name="BookOpen"
+                size={12}
+                color={
+                  normalizePath(selectedRoot) === normalizePath(projectRoot) &&
+                  !activeCompositeSpace
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight:
+                    normalizePath(selectedRoot) ===
+                      normalizePath(projectRoot) && !activeCompositeSpace
+                      ? "600"
+                      : "400",
+                  color:
+                    normalizePath(selectedRoot) ===
+                      normalizePath(projectRoot) && !activeCompositeSpace
+                      ? theme.colors.foreground
+                      : theme.colors.foregroundMuted,
+                }}
+              >
+                项目根目录
+              </Text>
+            </Pressable>
+          )}
+
+          {/* Composite Multi-Repo Wikis */}
+          {projectComposites.map((comp) => {
+            const active =
+              normalizePath(selectedRoot) === normalizePath(comp.rootPath);
+            const enabledCount = comp.members.filter((m) => m.enabled).length;
+            return (
+              <View
+                key={comp.id}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  borderRadius: 7,
+                  borderWidth: 1,
+                  borderColor: active
+                    ? theme.colors.accent
+                    : theme.colors.border,
+                  backgroundColor: active
+                    ? theme.colors.surface2
+                    : theme.colors.surface0,
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`切换到组合 Wiki：${comp.name}`}
+                  onPress={() => handleSwitchSpace(comp.rootPath)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingLeft: 9,
+                    paddingRight: 6,
+                    paddingVertical: 5,
+                  }}
+                >
+                  <Icon
+                    name="Layers"
+                    size={12}
+                    color={
+                      active
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted
+                    }
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: active ? "600" : "400",
+                      color: active
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                      maxWidth: 150,
+                    }}
+                  >
+                    {comp.name}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 10.5,
+                      color: theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {enabledCount}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`编辑组合 Wiki：${comp.name}`}
+                  onPress={() => {
+                    setEditingComposite(comp);
+                    setCompositeDraftMembers([]);
+                    setCompositeModalOpen(true);
+                  }}
+                  style={{
+                    paddingHorizontal: 5,
+                    paddingVertical: 5,
+                    borderLeftWidth: 1,
+                    borderLeftColor: theme.colors.border,
+                  }}
+                >
+                  <Icon
+                    name="SlidersHorizontal"
+                    size={11}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </Pressable>
+              </View>
+            );
+          })}
+
+          {/* Individual Sub-Repo / Sub-Folder Wiki Spaces */}
+          {projectFolders
+            .filter(
+              (f) => normalizePath(f.path) !== normalizePath(projectRoot),
+            )
+            .map((folder) => {
+              const active =
+                normalizePath(selectedRoot) === normalizePath(folder.path);
+              return (
+                <View
+                  key={folder.id}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: active
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                    backgroundColor: active
+                      ? theme.colors.surface2
+                      : theme.colors.surface0,
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`切换到子空间 Wiki：${folder.name}`}
+                    onPress={() => handleSwitchSpace(folder.path)}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingLeft: 9,
+                      paddingRight: active ? 5 : 9,
+                      paddingVertical: 5,
+                    }}
+                  >
+                    <Icon
+                      name={folder.isGitRepo ? "GitBranch" : "Folder"}
+                      size={12}
+                      color={
+                        active
+                          ? theme.colors.accent
+                          : folder.isGitRepo
+                            ? theme.colors.statusSuccess
+                            : theme.colors.foregroundMuted
+                      }
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: active ? "600" : "400",
+                        color: active
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
+                        maxWidth: 150,
+                      }}
+                    >
+                      {folder.name}
+                    </Text>
+                  </Pressable>
+                  {active && (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`移除子空间 ${folder.name}`}
+                      disabled={removeFolderMutation.isPending}
+                      onPress={() => removeFolderMutation.mutate(folder)}
+                      style={{
+                        paddingHorizontal: 5,
+                        paddingVertical: 5,
+                        borderLeftWidth: 1,
+                        borderLeftColor: theme.colors.border,
+                      }}
+                    >
+                      <Icon
+                        name="X"
+                        size={11}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                  )}
+                </View>
+              );
+            })}
+
+          {/* Action: Scan Git / Add Sub-Directories */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="扫描 Git 仓库或添加子目录"
+            onPress={() => setScannerModalOpen(true)}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: 7,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <Icon name="FolderSearch" size={12} color={theme.colors.accent} />
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: "500",
+                color: theme.colors.foreground,
+              }}
+            >
+              + 扫描 Git / 目录
+            </Text>
+          </Pressable>
+
+          {/* Action: Create Composite Wiki */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="组合多个目录生成大 Wiki"
+            onPress={() => {
+              setEditingComposite(null);
+              setCompositeDraftMembers([]);
+              setCompositeModalOpen(true);
+            }}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 9,
+              paddingVertical: 5,
+              borderRadius: 7,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <Icon name="Layers" size={12} color={theme.colors.accent} />
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: "500",
+                color: theme.colors.foreground,
+              }}
+            >
+              + 组合大 Wiki
+            </Text>
+          </Pressable>
+        </ScrollView>
+
+        {/* Active Composite Member Modules Strip */}
+        {activeCompositeSpace && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 7,
+                paddingVertical: 2.5,
+                borderRadius: 5,
+                backgroundColor: theme.colors.surface2,
+              }}
+            >
+              <Icon name="Layers" size={11} color={theme.colors.accent} />
+              <Text
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: "600",
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
+                {activeCompositeSpace.mode === "shared-parent"
+                  ? "共享父目录"
+                  : "镜像组合"}
+                {" · "}成员模块（点击切独立 Wiki）：
+              </Text>
+            </View>
+            {activeCompositeSpace.members
+              .filter((m) => m.enabled)
+              .map((member) => (
+                <Pressable
+                  key={member.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={`打开成员独立 Wiki：${member.moduleName}`}
+                  onPress={() => handleSwitchSpace(member.sourcePath)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 7,
+                    paddingVertical: 2.5,
+                    borderRadius: 5,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  }}
+                >
+                  <Icon
+                    name={member.isGitRepo ? "GitBranch" : "Folder"}
+                    size={10.5}
+                    color={
+                      member.isGitRepo
+                        ? theme.colors.statusSuccess
+                        : theme.colors.foregroundMuted
+                    }
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    {member.moduleName}
+                  </Text>
+                </Pressable>
+              ))}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="编辑组合 Wiki 成员"
+              onPress={() => {
+                setEditingComposite(activeCompositeSpace);
+                setCompositeDraftMembers([]);
+                setCompositeModalOpen(true);
+              }}
+              style={{
+                paddingHorizontal: 7,
+                paddingVertical: 2.5,
+                borderRadius: 5,
+                borderWidth: 1,
+                borderColor: theme.colors.accent,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: "600",
+                  color: theme.colors.accent,
+                }}
+              >
+                编辑成员
+              </Text>
+            </Pressable>
+          </ScrollView>
+        )}
       </View>
 
       {/* Top Compact Streaming Progress Bar (shown when reading a doc while generation runs — Qoder Screenshot 7) */}
@@ -2115,8 +2808,22 @@ export function WikiView({
                             color: theme.colors.foreground,
                           }}
                         >
-                          Repo Wiki 概览
+                          {isViewingSubSpace
+                            ? `${activeSpaceName} · Wiki 概览`
+                            : "Repo Wiki 概览"}
                         </Text>
+                        {isViewingSubSpace && (
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 11,
+                              color: theme.colors.foregroundMuted,
+                              fontFamily: "monospace",
+                            }}
+                          >
+                            {selectedRoot}
+                          </Text>
+                        )}
                       </View>
 
                       {isGenerating || isPaused ? (
@@ -2882,21 +3589,17 @@ export function WikiView({
                           paddingHorizontal: 14,
                         }}
                       >
-                        {/* 导出到 */}
+                        {/* 导出配置与执行 (修复旧版 .rwiki/export，支持按模块分发导出) */}
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel="导出到 .rwiki/export"
-                          disabled={!initialized || exportMutation.isPending}
-                          onPress={() => exportMutation.mutate()}
+                          accessibilityLabel="导出配置与执行"
+                          onPress={() => setExportModalOpen(true)}
                           style={{
                             flexDirection: "row",
                             alignItems: "center",
                             justifyContent: "space-between",
                             paddingVertical: 10,
-                            opacity:
-                              !initialized || exportMutation.isPending
-                                ? 0.45
-                                : 1,
+                            gap: 8,
                           }}
                         >
                           <Text
@@ -2905,17 +3608,19 @@ export function WikiView({
                               color: theme.colors.foreground,
                             }}
                           >
-                            {exportMutation.isPending ? "导出中..." : "导出到"}
+                            导出配置与执行
                           </Text>
                           <Text
+                            numberOfLines={1}
                             style={{
                               fontSize: 12,
-                              color: theme.colors.foregroundMuted,
+                              color: theme.colors.accent,
+                              flexShrink: 1,
                             }}
                           >
-                            {isSecondaryLanguage
-                              ? `.rwiki/export-${activeLanguage}`
-                              : ".rwiki/export"}
+                            {savedModuleRuleCount > 0
+                              ? `${savedExportDefaultDir} · ${savedModuleRuleCount} 个模块规则`
+                              : savedExportDefaultDir}
                           </Text>
                         </Pressable>
 
@@ -3358,11 +4063,67 @@ export function WikiView({
           </View>
         </Modal.Content>
       </Modal>
+      {/* Directory / Git Scanner Modal */}
+      <DirectoryScannerModal
+        open={scannerModalOpen}
+        onOpenChange={setScannerModalOpen}
+        theme={theme}
+        projectRootPath={projectRoot}
+        projectName={displayProjectName}
+        existingFolders={projectFolders}
+        onFoldersAdded={(firstAdded) => {
+          if (firstAdded) {
+            handleSwitchSpace(firstAdded);
+          }
+        }}
+        onCreateCompositeFromItems={(items) => {
+          setEditingComposite(null);
+          setCompositeDraftMembers(items);
+          setCompositeModalOpen(true);
+        }}
+      />
+
+      {/* Composite Multi-Repo Wiki Modal */}
+      <CompositeSpaceModal
+        open={compositeModalOpen}
+        onOpenChange={(open) => {
+          setCompositeModalOpen(open);
+          if (!open) {
+            setEditingComposite(null);
+            setCompositeDraftMembers([]);
+          }
+        }}
+        theme={theme}
+        projectRootPath={projectRoot}
+        projectName={displayProjectName}
+        availableFolders={projectFolders}
+        editingComposite={editingComposite}
+        initialMembers={compositeDraftMembers}
+        onSaved={(comp) => {
+          handleSwitchSpace(comp.rootPath);
+        }}
+        onRemoved={() => {
+          handleSwitchSpace(projectRoot);
+        }}
+      />
+
+      {/* Export Config & Module-Level Export Modal */}
+      <ExportConfigModal
+        open={exportModalOpen}
+        onOpenChange={setExportModalOpen}
+        theme={theme}
+        rootPath={selectedRoot}
+        spaceName={activeSpaceName}
+        language={activeLanguage}
+        initialized={initialized}
+        catalogPrefixes={catalogPrefixes}
+        compositeSpace={activeCompositeSpace}
+      />
     </View>
   );
 }
 
-/** Workspace / Explorer Panel wrapper: always resolves to the parent Project's Wiki. */
+/** Workspace / Explorer Panel wrapper: resolves parent Project and auto-detects Paseo git worktree. */
 export function WorkspaceWikiPanel({
   theme,
   layout,
@@ -3375,12 +4136,20 @@ export function WorkspaceWikiPanel({
 > & { onOpenSettings(): void }) {
   const ws = useWorkspace(workspaceId, (item) => ({
     projectRootPath: item.projectRootPath || item.directory,
+    directory: item.directory,
     projectName: item.projectDisplayName || item.title || item.name,
+    workspaceTitle: item.title || item.name,
   }));
 
   if (!ws?.projectRootPath) {
     return <Loading />;
   }
+
+  const worktreePath =
+    ws.directory &&
+    normalizePath(ws.directory) !== normalizePath(ws.projectRootPath)
+      ? ws.directory
+      : undefined;
 
   return (
     <WikiView
@@ -3389,6 +4158,8 @@ export function WorkspaceWikiPanel({
       hostId={host.id}
       initialRootPath={ws.projectRootPath}
       initialProjectName={ws.projectName}
+      worktreePath={worktreePath}
+      worktreeLabel={ws.workspaceTitle}
       lockedProject
       onOpenSettings={onOpenSettings}
     />

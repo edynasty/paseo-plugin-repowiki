@@ -6,15 +6,26 @@ import {
   wikiCancelJobRpc,
   wikiConfigInspectRpc,
   wikiConfigSyncRpc,
+  wikiCustomProjectsRemoveRpc,
+  wikiCustomProjectsUpsertRpc,
+  wikiExportConfigGetRpc,
+  wikiExportConfigSaveRpc,
   wikiExportRpc,
   wikiHooksToggleRpc,
   wikiInstallRwikiRpc,
   wikiJobStatusRpc,
   wikiOverviewRpc,
   wikiPaseoProvidersRpc,
+  wikiProjectSpacesRemoveCompositeRpc,
+  wikiProjectSpacesRemoveFolderRpc,
+  wikiProjectSpacesSetActiveRpc,
+  wikiProjectSpacesUpsertCompositeRpc,
+  wikiProjectSpacesUpsertFoldersRpc,
   wikiProjectsSummaryRpc,
   wikiReadRpc,
+  wikiRegistryGetRpc,
   wikiRunActionRpc,
+  wikiScanDirectoriesRpc,
   wikiSearchRpc,
   wikiVerifyRpc,
 } from "./shared/rpc";
@@ -84,6 +95,32 @@ export default function contribute(server: PluginServerContext) {
   server.handle(wikiHooksToggleRpc, handlers.hooksToggle);
   server.handle(wikiInstallRwikiRpc, handlers.installRwiki);
   server.handle(wikiPaseoProvidersRpc, handlers.paseoProviders);
+  server.handle(wikiRegistryGetRpc, handlers.registryGet);
+  server.handle(wikiCustomProjectsUpsertRpc, handlers.customProjectsUpsert);
+  server.handle(wikiCustomProjectsRemoveRpc, handlers.customProjectsRemove);
+  server.handle(wikiScanDirectoriesRpc, handlers.scanDirectories);
+  server.handle(
+    wikiProjectSpacesUpsertFoldersRpc,
+    handlers.projectSpacesUpsertFolders,
+  );
+  server.handle(
+    wikiProjectSpacesRemoveFolderRpc,
+    handlers.projectSpacesRemoveFolder,
+  );
+  server.handle(
+    wikiProjectSpacesUpsertCompositeRpc,
+    handlers.projectSpacesUpsertComposite,
+  );
+  server.handle(
+    wikiProjectSpacesRemoveCompositeRpc,
+    handlers.projectSpacesRemoveComposite,
+  );
+  server.handle(
+    wikiProjectSpacesSetActiveRpc,
+    handlers.projectSpacesSetActive,
+  );
+  server.handle(wikiExportConfigGetRpc, handlers.exportConfigGet);
+  server.handle(wikiExportConfigSaveRpc, handlers.exportConfigSave);
 
   return async () => {
     unsubscribeSettings();

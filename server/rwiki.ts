@@ -588,7 +588,7 @@ export class WikiJobManager {
         exitCode: 127,
         summary: `rwiki binary not found (${bin.path})`,
         outputTail:
-          "Install rwiki (`go install github.com/edynasty/RepoWiki/cmd/rwiki@v0.1.0`) or set the rwiki path in Settings > Plugins > RepoWiki.",
+          "Install rwiki from verified GitHub Releases in Settings > Plugins > RepoWiki (or set the rwiki path manually).",
       };
       this.jobs.set(key, {
         snapshot: failed,
@@ -989,7 +989,57 @@ async function fetchWithTimeout(
   }
 }
 
-const FALLBACK_RWIKI_RELEASE_TAG = "v0.1.0";
+const FALLBACK_RWIKI_RELEASE_TAG = "v0.2.0";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export function parseChecksumForAsset(
+  checksumText: string,
+  assetName: string,
+): string | null {
+  for (const rawLine of checksumText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = line.match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+    if (!match) continue;
+    const [, hash, fileField] = match;
+    const normalizedFile = fileField.trim().replace(/^\.\//, "");
+    if (normalizedFile === assetName) {
+      return hash.toLowerCase();
+    }
+  }
+  return null;
+}
+
+export function verifyArchiveSha256(
+  archiveBuf: Buffer,
+  checksumText: string,
+  assetName: string,
+): { ok: true; sha256: string } | { ok: false; error: string } {
+  const expectedHash = parseChecksumForAsset(checksumText, assetName);
+  if (!expectedHash || !SHA256_HEX_RE.test(expectedHash)) {
+    return {
+      ok: false,
+      error: `校验中止：checksums.txt 中缺少 ${assetName} 的有效 SHA-256 校验和，已停止安装`,
+    };
+  }
+  const actualHash = crypto
+    .createHash("sha256")
+    .update(archiveBuf)
+    .digest("hex")
+    .toLowerCase();
+  const expectedBuf = Buffer.from(expectedHash, "hex");
+  const actualBuf = Buffer.from(actualHash, "hex");
+  if (
+    expectedBuf.length !== actualBuf.length ||
+    !crypto.timingSafeEqual(expectedBuf, actualBuf)
+  ) {
+    return {
+      ok: false,
+      error: `校验失败：${assetName} SHA-256 不匹配 (expected ${expectedHash.slice(0, 12)}, got ${actualHash.slice(0, 12)})，已停止安装`,
+    };
+  }
+  return { ok: true, sha256: actualHash };
+}
 
 async function resolveLatestReleaseTag(): Promise<string> {
   const controller = new AbortController();
@@ -1054,31 +1104,21 @@ async function installFromGithubRelease(): Promise<{
     const archiveBuf = Buffer.from(await dlResp.arrayBuffer());
     await fs.writeFile(archivePath, archiveBuf);
 
-    // Verify SHA-256 against checksums.txt when published in the same release
+    // Strictly require and verify SHA-256 from checksums.txt BEFORE extracting or running anything
     const sumResp = await fetchWithTimeout(
       checksumsUrl,
       { "User-Agent": "paseo-plugin-repowiki" },
       15_000,
     );
-    if (sumResp.ok) {
-      const sumText = await sumResp.text();
-      const expectedLine = sumText
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find((l) => l.endsWith(` ${assetName}`) || l.endsWith(`*${assetName}`));
-      if (expectedLine) {
-        const expectedHash = expectedLine.split(/\s+/)[0]?.toLowerCase() ?? "";
-        const actualHash = crypto
-          .createHash("sha256")
-          .update(archiveBuf)
-          .digest("hex")
-          .toLowerCase();
-        if (expectedHash && actualHash !== expectedHash) {
-          throw new Error(
-            `校验失败：${assetName} SHA-256 不匹配 (expected ${expectedHash.slice(0, 12)}, got ${actualHash.slice(0, 12)})`,
-          );
-        }
-      }
+    if (!sumResp.ok) {
+      throw new Error(
+        `校验中止：无法获取 Release ${tag} 的 checksums.txt (HTTP ${sumResp.status})，已停止安装`,
+      );
+    }
+    const sumText = await sumResp.text();
+    const verifyResult = verifyArchiveSha256(archiveBuf, sumText, assetName);
+    if (!verifyResult.ok) {
+      throw new Error(verifyResult.error);
     }
 
     const extractDir = path.join(tmpDir, "extract");
@@ -1159,7 +1199,7 @@ async function installViaGo(): Promise<{
 }
 
 export async function installRwikiBinary(
-  method: "auto" | "release" | "go" = "auto",
+  method: "release" | "go" = "release",
 ): Promise<{
   ok: boolean;
   rwikiPath: string;
@@ -1167,41 +1207,31 @@ export async function installRwikiBinary(
   method: string;
   message: string;
 }> {
-  const errors: string[] = [];
-
-  if (method === "auto" || method === "release") {
+  if (method === "release") {
     try {
       const res = await installFromGithubRelease();
-      if (res.ok) {
-        return { ...res, method: "github-release" };
-      }
-      errors.push(res.message);
+      return { ...res, method: "github-release" };
     } catch (err) {
-      errors.push(
-        `GitHub Release: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      return {
+        ok: false,
+        rwikiPath: "",
+        rwikiVersion: "",
+        method: "github-release",
+        message: `GitHub Release 安装失败：${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   }
 
-  if (method === "auto" || method === "go") {
-    try {
-      const res = await installViaGo();
-      if (res.ok) {
-        return { ...res, method: "go-install" };
-      }
-      errors.push(res.message);
-    } catch (err) {
-      errors.push(
-        `go install: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+  try {
+    const res = await installViaGo();
+    return { ...res, method: "go-install" };
+  } catch (err) {
+    return {
+      ok: false,
+      rwikiPath: "",
+      rwikiVersion: "",
+      method: "go-install",
+      message: `go install 安装失败：${err instanceof Error ? err.message : String(err)}`,
+    };
   }
-
-  return {
-    ok: false,
-    rwikiPath: "",
-    rwikiVersion: "",
-    method,
-    message: `自动安装 rwiki 失败：${errors.join("；")}`,
-  };
 }

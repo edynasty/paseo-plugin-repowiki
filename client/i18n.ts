@@ -36,12 +36,23 @@ const zhMessages = {
     installUpdateLabel: "更新 / 重装 rwiki CLI",
     installNewLabel: "一键安装 rwiki CLI",
     installUpdateHint:
-      "自动下载 GitHub 最新 Release（校验 SHA-256），覆盖安装至 ~/.local/bin/rwiki",
+      "下载 GitHub 最新 Release 并严格校验 checksums.txt SHA-256（缺失或不匹配时中止安装）",
     installNewHint:
-      "本机未检测到 rwiki，点击自动下载官方预编译 Release（失败自动回退 go install）",
+      "从 GitHub Releases 下载对应平台预编译包并严格校验 SHA-256（校验缺失或失败时中止，不自动回退）",
     installingAction: "安装中...",
     installLatestAction: "安装最新版",
     installOneClickAction: "一键安装 rwiki",
+    installGoLabel: "通过 Go 从源码安装（可选）",
+    installGoHint:
+      "需要本机已安装 Go 工具链；点击后将先弹窗确认源码仓库与完整命令再执行",
+    installGoAction: "Go 源码安装",
+    installGoModalTitle: "确认通过 Go 从源码安装 rwiki",
+    installGoModalNotice:
+      "此方式将使用本机 Go 工具链直接从源码编译安装，不使用 GitHub Release 的 SHA-256 预编译包校验。请确认以下来源与命令后再继续：",
+    installGoSourceLabel: "源码仓库",
+    installGoCommandLabel: "将执行的命令",
+    installGoCancel: "取消",
+    installGoConfirm: "确认并执行安装",
 
     envCheckLabel: "环境检测",
     envCheckHint: "重新检查 rwiki 版本、配置文件及本机可用 Coding Agent CLI",
@@ -229,12 +240,23 @@ const enMessages: MessageShape<typeof zhMessages> = {
     installUpdateLabel: "Update / Reinstall rwiki CLI",
     installNewLabel: "Install rwiki CLI",
     installUpdateHint:
-      "Download the latest GitHub Release (SHA-256 verified) and install to ~/.local/bin/rwiki",
+      "Download the latest GitHub Release and strictly verify SHA-256 against checksums.txt (aborts if missing or invalid)",
     installNewHint:
-      "rwiki not found locally. Click to download the official release (falls back to go install).",
+      "Download the matching platform archive from GitHub Releases with strict SHA-256 verification (aborts on checksum failure; no silent fallback)",
     installingAction: "Installing...",
     installLatestAction: "Install Latest",
     installOneClickAction: "Install rwiki",
+    installGoLabel: "Install from Go Source (Optional)",
+    installGoHint:
+      "Requires a local Go toolchain; opens a confirmation dialog showing the source repository and exact command before running",
+    installGoAction: "Install via Go",
+    installGoModalTitle: "Confirm Go Source Install",
+    installGoModalNotice:
+      "This compiles rwiki from source using your local Go toolchain instead of verifying a GitHub Release archive with SHA-256. Review the source and command before continuing:",
+    installGoSourceLabel: "Source repository",
+    installGoCommandLabel: "Command to run",
+    installGoCancel: "Cancel",
+    installGoConfirm: "Confirm & Run",
 
     envCheckLabel: "Environment Check",
     envCheckHint: "Re-check rwiki version, config file, and local Coding Agent CLIs",

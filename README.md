@@ -6,7 +6,10 @@ A [Paseo](https://paseo.sh) plugin that integrates [RepoWiki (`rwiki`)](https://
 
 ## Features
 
-- **Dedicated RepoWiki view & sidebar integration** — Open all projects in the RepoWiki lobby, use the optional **Projects + Wiki** sidebar view (`Settings > Sidebar > Sidebar view`) for per-project freshness counts, or jump straight into a workspace's Wiki panel, Command Center action, or `/wiki` composer slash command.
+- **Dedicated RepoWiki view & sidebar integration** — Open all projects (plus custom local project directories) in the RepoWiki lobby, use the optional **Projects + Wiki** sidebar view (`Settings > Sidebar > Sidebar view`) for per-project freshness counts, or jump straight into a workspace's Wiki panel, Command Center action, or `/wiki` composer slash command.
+- **Multi-folder, Git scanner & composite Wiki workspaces** — Inside any project, recursively scan nested `.git` repositories and subdirectories, switch between independent sub-repo wikis or active Paseo Git worktrees, and combine multiple repositories/directories into a unified composite Wiki (zero-copy `shared-parent` mode or cross-path incremental `composite-mirror` mode).
+- **Configurable whole-space & per-module export** — Export Markdown or JSON documentation (with optional per-language folders) to custom target directories outside `.rwiki/`, or split entries by module prefix into each sub-repository's own docs folder.
+- **Strict SHA-256 release installer + explicit Go source option** — Optional one-click GitHub Release installation strictly verifies `checksums.txt` SHA-256 and aborts if missing or mismatched; Go source installation (`go install github.com/edynasty/RepoWiki/cmd/rwiki@latest`) is separated behind an explicit confirmation dialog showing the source and command.
 - **Full catalog reader & progressive inspection** — Browse grouped catalog navigation in catalog order, run full-text search across entries, read rendered Markdown documentation, and inspect line-level source evidence and freshness (`fresh`, `stale`, `unknown`).
 - **One-click generation, incremental updates & regeneration** — Initialize `.rwiki`, generate full wikis, update only stale entries, resume failed entries, pause/cancel active runs, or perform a clean per-language regeneration with live progress and redacted run logs.
 - **Bilingual English & Simplified Chinese wikis** — Switch seamlessly between `EN` and `中文` per project. The primary language writes to the repository's `.rwiki/knowledge/` directory; secondary languages run in isolated per-project shadow workspaces under Paseo's plugin data directory without touching your working tree.
@@ -34,7 +37,7 @@ paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki
 Or install a pinned release tag:
 
 ```bash
-paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki/tree/v0.1.0
+paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki/tree/v0.2.0
 ```
 
 Then open **Settings > Plugins > RepoWiki** in Paseo to verify `rwiki` detection and configure your preferred executor (Direct API or local coding agent CLI).

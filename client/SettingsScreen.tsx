@@ -6,6 +6,7 @@ import {
 } from "@getpaseo/plugin/client";
 import {
   Loading,
+  Modal,
   SettingsAction,
   SettingsCard,
   SettingsInput,
@@ -18,7 +19,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   type AgentPreset,
   type ApiProtocol,
@@ -88,6 +89,7 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
   );
   const [hydratedRevision, setHydratedRevision] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [goConfirmOpen, setGoConfirmOpen] = useState(false);
   const [contextInputRev, setContextInputRev] = useState(0);
 
   const baseUrlRef = useRef<SettingsInputHandle | null>(null);
@@ -204,7 +206,7 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
   });
 
   const installMutation = useMutation({
-    mutationFn: () => installRwiki({ method: "auto" }),
+    mutationFn: (method: "release" | "go") => installRwiki({ method }),
     onSuccess: async (res) => {
       if (res.ok) {
         toast.show(res.message, { variant: "success" });
@@ -454,7 +456,19 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
                   : t("settings.installOneClickAction")
             }
             disabled={installMutation.isPending}
-            onPress={() => installMutation.mutate()}
+            onPress={() => installMutation.mutate("release")}
+          />
+
+          <SettingsAction
+            label={t("settings.installGoLabel")}
+            hint={t("settings.installGoHint")}
+            actionLabel={
+              installMutation.isPending
+                ? t("settings.installingAction")
+                : t("settings.installGoAction")
+            }
+            disabled={installMutation.isPending}
+            onPress={() => setGoConfirmOpen(true)}
           />
 
           <SettingsAction
@@ -853,6 +867,135 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
           />
         </SettingsCard>
       </SettingsSection>
+
+      {/* Separate explicit confirmation modal before running `go install` */}
+      <Modal
+        title={t("settings.installGoModalTitle")}
+        open={goConfirmOpen}
+        onOpenChange={setGoConfirmOpen}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            <Text
+              style={{
+                fontSize: 12.5,
+                color: theme.colors.foregroundMuted,
+                lineHeight: 18,
+              }}
+            >
+              {t("settings.installGoModalNotice")}
+            </Text>
+
+            <View
+              style={{
+                padding: 10,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                gap: 8,
+              }}
+            >
+              <View style={{ gap: 2 }}>
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  {t("settings.installGoSourceLabel")}
+                </Text>
+                <Text
+                  selectable
+                  style={{
+                    fontSize: 12.5,
+                    fontFamily: "monospace",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  https://github.com/edynasty/RepoWiki
+                </Text>
+              </View>
+
+              <View style={{ gap: 2 }}>
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  {t("settings.installGoCommandLabel")}
+                </Text>
+                <Text
+                  selectable
+                  style={{
+                    fontSize: 12,
+                    fontFamily: "monospace",
+                    color: theme.colors.accent,
+                  }}
+                >
+                  go install github.com/edynasty/RepoWiki/cmd/rwiki@latest
+                </Text>
+              </View>
+            </View>
+
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "flex-end",
+                gap: 8,
+                paddingTop: 4,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("settings.installGoCancel")}
+                onPress={() => setGoConfirmOpen(false)}
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                }}
+              >
+                <Text style={{ fontSize: 12.5, color: theme.colors.foreground }}>
+                  {t("settings.installGoCancel")}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("settings.installGoConfirm")}
+                disabled={installMutation.isPending}
+                onPress={() => {
+                  setGoConfirmOpen(false);
+                  installMutation.mutate("go");
+                }}
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  backgroundColor: theme.colors.accent,
+                  opacity: installMutation.isPending ? 0.5 : 1,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  {t("settings.installGoConfirm")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }

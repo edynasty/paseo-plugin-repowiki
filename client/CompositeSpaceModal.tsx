@@ -1,0 +1,690 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import { useRpc } from "@getpaseo/plugin/client";
+import {
+  Icon,
+  Modal,
+  ScrollView,
+  TextInput,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import {
+  type CompositeSpace,
+  type ProjectSpaceFolder,
+  wikiProjectSpacesRemoveCompositeRpc,
+  wikiProjectSpacesUpsertCompositeRpc,
+} from "../shared/rpc";
+
+export interface DraftCompositeMember {
+  id?: string;
+  moduleName: string;
+  sourcePath: string;
+  isGitRepo: boolean;
+  enabled: boolean;
+  exportDir: string;
+}
+
+export interface CompositeSpaceModalProps {
+  open: boolean;
+  onOpenChange(open: boolean): void;
+  theme: PluginTheme;
+  projectRootPath: string;
+  projectName: string;
+  availableFolders: ProjectSpaceFolder[];
+  editingComposite?: CompositeSpace | null;
+  initialMembers?: Array<{
+    moduleName: string;
+    sourcePath: string;
+    isGitRepo: boolean;
+  }>;
+  onSaved?(composite: CompositeSpace): void;
+  onRemoved?(): void;
+}
+
+function guessModuleName(sourcePath: string, projectRoot: string): string {
+  const normProj = projectRoot.replace(/\/+$/, "");
+  const normSrc = sourcePath.replace(/\/+$/, "");
+  if (normSrc.startsWith(normProj + "/")) {
+    return normSrc.slice(normProj.length + 1);
+  }
+  const parts = normSrc.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || "module";
+}
+
+export function CompositeSpaceModal({
+  open,
+  onOpenChange,
+  theme,
+  projectRootPath,
+  projectName,
+  availableFolders,
+  editingComposite,
+  initialMembers,
+  onSaved,
+  onRemoved,
+}: CompositeSpaceModalProps) {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const upsertComposite = useRpc(wikiProjectSpacesUpsertCompositeRpc);
+  const removeComposite = useRpc(wikiProjectSpacesRemoveCompositeRpc);
+
+  const [name, setName] = useState("");
+  const [forceMirror, setForceMirror] = useState(false);
+  const [members, setMembers] = useState<DraftCompositeMember[]>([]);
+  const [extraPathsInput, setExtraPathsInput] = useState("");
+  const [cleanupMirrorOnDelete, setCleanupMirrorOnDelete] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    if (editingComposite) {
+      setName(editingComposite.name);
+      setForceMirror(editingComposite.mode === "composite-mirror");
+      setMembers(
+        editingComposite.members.map((m) => ({
+          id: m.id,
+          moduleName: m.moduleName,
+          sourcePath: m.sourcePath,
+          isGitRepo: m.isGitRepo,
+          enabled: m.enabled,
+          exportDir: m.exportDir ?? "",
+        })),
+      );
+    } else if (initialMembers && initialMembers.length > 0) {
+      setName(`${projectName} 汇总 Wiki`);
+      setForceMirror(false);
+      setMembers(
+        initialMembers.map((m) => ({
+          moduleName: m.moduleName,
+          sourcePath: m.sourcePath,
+          isGitRepo: m.isGitRepo,
+          enabled: true,
+          exportDir: "",
+        })),
+      );
+    } else {
+      setName(`${projectName} 汇总 Wiki`);
+      setForceMirror(false);
+      setMembers(
+        availableFolders.map((f) => ({
+          moduleName: f.relativePath || f.name,
+          sourcePath: f.path,
+          isGitRepo: f.isGitRepo,
+          enabled: true,
+          exportDir: "",
+        })),
+      );
+    }
+    setExtraPathsInput("");
+    setCleanupMirrorOnDelete(false);
+  }, [open, editingComposite, initialMembers, projectName, availableFolders]);
+
+  const memberPathSet = useMemo(
+    () => new Set(members.map((m) => m.sourcePath)),
+    [members],
+  );
+
+  const unaddedProjectFolders = useMemo(
+    () => availableFolders.filter((f) => !memberPathSet.has(f.path)),
+    [availableFolders, memberPathSet],
+  );
+
+  const saveMutation = useMutation({
+    mutationFn: async () => {
+      return upsertComposite({
+        projectRootPath,
+        id: editingComposite?.id,
+        name: name.trim(),
+        forceMirror,
+        members: members.map((m) => ({
+          id: m.id,
+          moduleName: m.moduleName.trim() || guessModuleName(m.sourcePath, projectRootPath),
+          sourcePath: m.sourcePath.trim(),
+          enabled: m.enabled,
+          exportDir: m.exportDir.trim() || undefined,
+        })),
+      });
+    },
+    onSuccess: (res) => {
+      if (!res.ok || !res.composite) {
+        toast.error(res.error || "保存组合 Wiki 失败");
+        return;
+      }
+      void queryClient.invalidateQueries({ queryKey: ["repowiki", "registry"] });
+      void queryClient.invalidateQueries({ queryKey: ["repowiki", "lobby-summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["repowiki", "summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["repowiki", "overview"] });
+      toast.show(
+        `已保存组合「${res.composite.name}」（${
+          res.composite.mode === "shared-parent"
+            ? "同父目录零拷贝"
+            : "跨路径增量镜像"
+        }）`,
+        { variant: "success" },
+      );
+      onSaved?.(res.composite);
+      onOpenChange(false);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "保存组合失败");
+    },
+  });
+
+  const removeMutation = useMutation({
+    mutationFn: async () => {
+      if (!editingComposite) return null;
+      return removeComposite({
+        projectRootPath,
+        compositeId: editingComposite.id,
+        cleanupMirror: cleanupMirrorOnDelete,
+      });
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["repowiki", "registry"] });
+      void queryClient.invalidateQueries({ queryKey: ["repowiki", "lobby-summaries"] });
+      void queryClient.invalidateQueries({ queryKey: ["repowiki", "summaries"] });
+      toast.show("已移除组合 Wiki", { variant: "success" });
+      onRemoved?.();
+      onOpenChange(false);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "移除失败");
+    },
+  });
+
+  const handleAddManualPaths = () => {
+    const lines = extraPathsInput
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return;
+    setMembers((prev) => {
+      const existing = new Set(prev.map((m) => m.sourcePath));
+      const added: DraftCompositeMember[] = [];
+      for (const p of lines) {
+        if (existing.has(p)) continue;
+        existing.add(p);
+        added.push({
+          moduleName: guessModuleName(p, projectRootPath),
+          sourcePath: p,
+          isGitRepo: false,
+          enabled: true,
+          exportDir: "",
+        });
+      }
+      return [...prev, ...added];
+    });
+    setExtraPathsInput("");
+  };
+
+  return (
+    <Modal
+      title={editingComposite ? `编辑组合 Wiki · ${editingComposite.name}` : "新建组合大 Wiki"}
+      open={open}
+      onOpenChange={onOpenChange}
+    >
+      <Modal.Content>
+        <ScrollView style={{ maxHeight: 580 }}>
+          <View style={{ gap: 14, paddingBottom: 8 }}>
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: theme.colors.foregroundMuted,
+              }}
+            >
+              像配置 module 一样自由组合多个目录或 .git 仓库生成一份汇总大 Wiki。所有成员在同一父目录下时自动使用零拷贝模式；跨任意路径或需独立隔离时自动使用增量镜像模式。
+            </Text>
+
+            {/* Name */}
+            <View style={{ gap: 6 }}>
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                组合名称
+              </Text>
+              <TextInput
+                value={name}
+                onChangeText={setName}
+                placeholder="例如：LumenCortex 汇总 Wiki"
+              />
+            </View>
+
+            {/* Force mirror toggle */}
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setForceMirror((v) => !v)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingHorizontal: 11,
+                paddingVertical: 8,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: forceMirror
+                  ? theme.colors.accent
+                  : theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+              }}
+            >
+              <Icon
+                name={forceMirror ? "CheckSquare" : "Square"}
+                size={14}
+                color={
+                  forceMirror
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: "500",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  强制使用独立镜像空间（不修改父目录的 .rwiki/config.yaml）
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 11,
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  适合在同一父目录下创建多套不同子集组合，或完全不想动原目录文件时开启。
+                </Text>
+              </View>
+            </Pressable>
+
+            {/* Members list */}
+            <View style={{ gap: 8 }}>
+              <Text
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                包含的模块 / 仓库成员（已启用 {members.filter((m) => m.enabled).length}/{members.length}）
+              </Text>
+
+              {members.length === 0 ? (
+                <View
+                  style={{
+                    padding: 14,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: theme.colors.foregroundMuted,
+                    }}
+                  >
+                    暂无成员，请从下方快速添加本项目子空间，或手动输入目录路径。
+                  </Text>
+                </View>
+              ) : (
+                <View style={{ gap: 8 }}>
+                  {members.map((m, idx) => (
+                    <View
+                      key={`${m.sourcePath}-${idx}`}
+                      style={{
+                        padding: 10,
+                        borderRadius: 9,
+                        borderWidth: 1,
+                        borderColor: m.enabled
+                          ? theme.colors.border
+                          : theme.colors.surface2,
+                        backgroundColor: theme.colors.surface1,
+                        opacity: m.enabled ? 1 : 0.6,
+                        gap: 8,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 8,
+                        }}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            setMembers((prev) =>
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? { ...item, enabled: !item.enabled }
+                                  : item,
+                              ),
+                            )
+                          }
+                        >
+                          <Icon
+                            name={m.enabled ? "CheckSquare" : "Square"}
+                            size={15}
+                            color={
+                              m.enabled
+                                ? theme.colors.accent
+                                : theme.colors.foregroundMuted
+                            }
+                          />
+                        </Pressable>
+
+                        <View style={{ flex: 1 }}>
+                          <TextInput
+                            value={m.moduleName}
+                            onChangeText={(val) =>
+                              setMembers((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, moduleName: val } : item,
+                                ),
+                              )
+                            }
+                            placeholder="模块别名 (如 core)"
+                            style={{ fontSize: 12.5 }}
+                          />
+                        </View>
+
+                        {m.isGitRepo && (
+                          <View
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 2,
+                              borderRadius: 4,
+                              borderWidth: 1,
+                              borderColor: theme.colors.accent,
+                            }}
+                          >
+                            <Text
+                              style={{ fontSize: 10.5, color: theme.colors.accent }}
+                            >
+                              Git
+                            </Text>
+                          </View>
+                        )}
+
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="移除成员"
+                          onPress={() =>
+                            setMembers((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          style={{ padding: 4 }}
+                        >
+                          <Icon
+                            name="Trash2"
+                            size={14}
+                            color={theme.colors.statusDanger}
+                          />
+                        </Pressable>
+                      </View>
+
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 11,
+                          color: theme.colors.foregroundMuted,
+                          fontFamily: "monospace",
+                        }}
+                      >
+                        源码：{m.sourcePath}
+                      </Text>
+
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 8,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11.5,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          模块导出目录（可选）
+                        </Text>
+                        <View style={{ flex: 1 }}>
+                          <TextInput
+                            value={m.exportDir}
+                            onChangeText={(val) =>
+                              setMembers((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, exportDir: val } : item,
+                                ),
+                              )
+                            }
+                            placeholder="如 docs/wiki 或绝对路径"
+                            style={{ fontSize: 11.5, fontFamily: "monospace" }}
+                          />
+                        </View>
+                      </View>
+                    </View>
+                  ))}
+                </View>
+              )}
+            </View>
+
+            {/* Quick-add from existing project sub-folders */}
+            {unaddedProjectFolders.length > 0 && (
+              <View style={{ gap: 6 }}>
+                <Text
+                  style={{
+                    fontSize: 12,
+                    color: theme.colors.foregroundMuted,
+                  }}
+                >
+                  从本项目已扫描子空间快速加入：
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {unaddedProjectFolders.map((f) => (
+                    <Pressable
+                      key={f.id}
+                      accessibilityRole="button"
+                      onPress={() =>
+                        setMembers((prev) => [
+                          ...prev,
+                          {
+                            moduleName: f.relativePath || f.name,
+                            sourcePath: f.path,
+                            isGitRepo: f.isGitRepo,
+                            enabled: true,
+                            exportDir: "",
+                          },
+                        ])
+                      }
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        paddingHorizontal: 9,
+                        paddingVertical: 5,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface1,
+                      }}
+                    >
+                      <Icon name="Plus" size={11} color={theme.colors.accent} />
+                      <Text
+                        style={{ fontSize: 12, color: theme.colors.foreground }}
+                      >
+                        {f.name}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            )}
+
+            {/* Add arbitrary paths */}
+            <View style={{ gap: 6 }}>
+              <Text
+                style={{
+                  fontSize: 12,
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
+                手动添加其他目录（支持跨任意磁盘路径，每行一个）：
+              </Text>
+              <TextInput
+                multiline
+                numberOfLines={2}
+                value={extraPathsInput}
+                onChangeText={setExtraPathsInput}
+                placeholder="/Users/.../repo-a&#10;/Users/.../repo-b"
+                style={{ minHeight: 54, fontSize: 12, fontFamily: "monospace" }}
+              />
+              <Pressable
+                accessibilityRole="button"
+                onPress={handleAddManualPaths}
+                style={{
+                  alignSelf: "flex-start",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 7,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                }}
+              >
+                <Icon name="Plus" size={12} color={theme.colors.foreground} />
+                <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
+                  添加到成员列表
+                </Text>
+              </Pressable>
+            </View>
+
+            {/* Footer actions */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 10,
+                paddingTop: 6,
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
+              }}
+            >
+              {editingComposite ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={removeMutation.isPending}
+                    onPress={() => removeMutation.mutate()}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                      borderRadius: 7,
+                      borderWidth: 1,
+                      borderColor: theme.colors.statusDanger,
+                    }}
+                  >
+                    <Icon
+                      name="Trash2"
+                      size={13}
+                      color={theme.colors.statusDanger}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        color: theme.colors.statusDanger,
+                      }}
+                    >
+                      移除组合
+                    </Text>
+                  </Pressable>
+                  {editingComposite.mode === "composite-mirror" && (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setCleanupMirrorOnDelete((v) => !v)}
+                      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                    >
+                      <Icon
+                        name={cleanupMirrorOnDelete ? "CheckSquare" : "Square"}
+                        size={12}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          color: theme.colors.foregroundMuted,
+                        }}
+                      >
+                        清理镜像缓存
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              ) : (
+                <View />
+              )}
+
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => onOpenChange(false)}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                  }}
+                >
+                  <Text
+                    style={{ fontSize: 12.5, color: theme.colors.foreground }}
+                  >
+                    取消
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={saveMutation.isPending}
+                  onPress={() => saveMutation.mutate()}
+                  style={{
+                    paddingHorizontal: 16,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    backgroundColor: theme.colors.accent,
+                    opacity: saveMutation.isPending ? 0.6 : 1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: "600",
+                      color: theme.colors.accentForeground,
+                    }}
+                  >
+                    {saveMutation.isPending ? "保存中..." : "保存组合 Wiki"}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        </ScrollView>
+      </Modal.Content>
+    </Modal>
+  );
+}
