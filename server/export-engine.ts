@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -184,15 +185,6 @@ async function readExistingExportMarker(
   }
 }
 
-async function isDirEmptyOrMissing(dirPath: string): Promise<boolean> {
-  try {
-    const entries = await fs.readdir(dirPath);
-    return entries.length === 0;
-  } catch {
-    return true;
-  }
-}
-
 /**
  * Checks whether writing `plannedRelPaths` into `targetDir` would overwrite any
  * existing file that is NOT owned (and unmodified) by a prior RepoWiki export.
@@ -317,19 +309,348 @@ function extractTitleAndSummary(
   };
 }
 
-async function copyStagedFilesExclusively(
+const DARWIN_SYSTEM_SYMLINK_ROOTS = new Set(["/tmp", "/var", "/etc"]);
+
+export interface ExportRootSafetyOptions {
+  baseRoot?: string;
+  rawTargetDir?: string;
+  selectedBaseDir?: string;
+}
+
+function isErrnoCode(err: unknown, code: string): boolean {
+  return (err as NodeJS.ErrnoException | undefined)?.code === code;
+}
+
+/**
+ * Verifies that the selected export root directory (and any existing parent
+ * segments within `baseRoot` or `selectedBaseDir`) is not a symbolic link or
+ * non-directory. Never confirmable — always a hard rejection.
+ */
+export async function assertSafeTargetDirRoot(
+  resolvedDir: string,
+  opts?: ExportRootSafetyOptions,
+): Promise<string | null> {
+  const normTarget = path.resolve(resolvedDir);
+
+  if (opts?.selectedBaseDir) {
+    const normSelected = path.resolve(opts.selectedBaseDir);
+    if (normSelected !== normTarget) {
+      try {
+        const st = await fs.lstat(normSelected);
+        if (st.isSymbolicLink()) {
+          return `导出已拒绝：所选导出目录是符号链接 (${normSelected})，禁止跟随符号链接写入`;
+        }
+        if (!st.isDirectory()) {
+          return `导出已拒绝：所选导出路径已存在且不是目录 (${normSelected})`;
+        }
+      } catch (err) {
+        if (!isErrnoCode(err, "ENOENT")) {
+          return `导出已拒绝：无法检查所选导出目录 (${normSelected})`;
+        }
+      }
+    }
+  }
+
+  // Check resolvedDir itself, or if it does not exist yet, its deepest existing ancestor.
+  let targetExists = false;
+  try {
+    const st = await fs.lstat(normTarget);
+    targetExists = true;
+    if (st.isSymbolicLink()) {
+      return `导出已拒绝：目标导出目录是符号链接 (${normTarget})，禁止跟随符号链接写入`;
+    }
+    if (!st.isDirectory()) {
+      return `导出已拒绝：目标导出路径已存在且不是目录 (${normTarget})`;
+    }
+  } catch (err) {
+    if (!isErrnoCode(err, "ENOENT")) {
+      return `导出已拒绝：无法检查目标导出目录 (${normTarget})`;
+    }
+  }
+
+  if (!targetExists) {
+    let cur = path.dirname(normTarget);
+    while (true) {
+      try {
+        const st = await fs.lstat(cur);
+        const isDarwinRootAlias =
+          process.platform === "darwin" && DARWIN_SYSTEM_SYMLINK_ROOTS.has(cur);
+        if (st.isSymbolicLink() && !isDarwinRootAlias) {
+          return `导出已拒绝：目标导出目录的父目录是符号链接 (${cur})，禁止跟随符号链接写入`;
+        }
+        if (!st.isDirectory() && !isDarwinRootAlias) {
+          return `导出已拒绝：目标导出目录的父路径不是目录 (${cur})`;
+        }
+        break;
+      } catch (err) {
+        if (!isErrnoCode(err, "ENOENT")) {
+          return `导出已拒绝：无法检查导出父目录 (${cur})`;
+        }
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+
+  // When targetDir was given relative to baseRoot, reject any symlinked segment between baseRoot and resolvedDir.
+  if (opts?.baseRoot && opts.rawTargetDir) {
+    const trimmed = opts.rawTargetDir.trim() || "docs/wiki";
+    const expanded = trimmed.replace(/^~(?=$|[\\/])/, os.homedir());
+    const normBase = path.resolve(opts.baseRoot);
+    if (!path.isAbsolute(expanded) && isInsideDir(normBase, normTarget)) {
+      const rel = path.relative(normBase, normTarget);
+      const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+      let cur = normBase;
+      for (const seg of segments) {
+        cur = path.join(cur, seg);
+        try {
+          const st = await fs.lstat(cur);
+          if (st.isSymbolicLink()) {
+            return `导出已拒绝：导出路径包含符号链接目录 (${cur})，禁止跟随符号链接写入`;
+          }
+          if (!st.isDirectory()) {
+            return `导出已拒绝：导出路径包含非目录 (${cur})`;
+          }
+        } catch (err) {
+          if (isErrnoCode(err, "ENOENT")) break;
+          return `导出已拒绝：无法检查导出目录 (${cur})`;
+        }
+      }
+    }
+  }
+
+  if (opts?.selectedBaseDir) {
+    const normSelected = path.resolve(opts.selectedBaseDir);
+    if (normSelected !== normTarget) {
+      const canonicalSelected = await canonicalizeDir(normSelected);
+      const canonicalTarget = await canonicalizeDir(normTarget);
+      if (!isInsideDir(canonicalSelected, canonicalTarget)) {
+        return `导出已拒绝：目标目录解析到所选导出目录之外 (${normTarget} -> ${canonicalTarget})`;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Hard safety check for EVERY planned output path in `targetDir`.
+ * Rejects symbolic links in any destination file or parent directory,
+ * non-regular target files, unsafe relative paths, or any path that
+ * resolves outside the canonical selected export folder.
+ *
+ * Runs unconditionally for both whole-space and module exports,
+ * including after overwrite confirmation (`allowOverwrite: true`).
+ */
+export async function assertSafeExportPaths(
+  targetDir: string,
+  plannedRelPaths: string[],
+  rootOpts?: ExportRootSafetyOptions,
+): Promise<string | null> {
+  const rootErr = await assertSafeTargetDirRoot(targetDir, rootOpts);
+  if (rootErr) return rootErr;
+
+  const normTarget = path.resolve(targetDir);
+  const canonicalTarget = await canonicalizeDir(normTarget);
+
+  for (const rawRel of plannedRelPaths) {
+    const safeRel = isSafeRelativeMarkerPath(rawRel);
+    if (!safeRel) {
+      return `导出已拒绝：包含非法导出路径 (${rawRel})`;
+    }
+    const parts = safeRel.split("/");
+
+    // Walk every intermediate parent directory segment inside targetDir
+    let cur = normTarget;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = path.join(cur, parts[i]);
+      let exists = false;
+      try {
+        const st = await fs.lstat(cur);
+        exists = true;
+        if (st.isSymbolicLink()) {
+          return `导出已拒绝：目标父目录是符号链接 (${cur})，禁止跟随符号链接写入`;
+        }
+        if (!st.isDirectory()) {
+          return `导出已拒绝：目标父路径已存在且不是目录 (${cur})`;
+        }
+      } catch (err) {
+        if (!isErrnoCode(err, "ENOENT")) {
+          return `导出已拒绝：无法检查目标父目录 (${cur})`;
+        }
+      }
+      if (exists) {
+        const canonicalCur = await canonicalizeDir(cur);
+        if (
+          canonicalCur === canonicalTarget ||
+          !isInsideDir(canonicalTarget, canonicalCur)
+        ) {
+          return `导出已拒绝：目标父目录解析到导出目录之外 (${cur} -> ${canonicalCur})`;
+        }
+      } else {
+        // Parent does not exist yet; remaining nested dirs do not exist either
+        break;
+      }
+    }
+
+    // Check destination file leaf itself
+    const fullPath = path.join(normTarget, ...parts);
+    try {
+      const st = await fs.lstat(fullPath);
+      if (st.isSymbolicLink()) {
+        return `导出已拒绝：目标文件是符号链接 (${fullPath})，禁止跟随符号链接覆盖目标`;
+      }
+      if (!st.isFile()) {
+        return `导出已拒绝：目标路径已存在且不是普通文件 (${fullPath})`;
+      }
+    } catch (err) {
+      if (!isErrnoCode(err, "ENOENT")) {
+        return `导出已拒绝：无法检查目标文件 (${fullPath})`;
+      }
+    }
+
+    const canonicalLeaf = await canonicalizeDir(fullPath);
+    if (
+      canonicalLeaf === canonicalTarget ||
+      !isInsideDir(canonicalTarget, canonicalLeaf)
+    ) {
+      return `导出已拒绝：目标文件解析到导出目录之外 (${fullPath} -> ${canonicalLeaf})`;
+    }
+  }
+
+  return null;
+}
+
+async function ensureSafeTargetRootExists(
+  targetDir: string,
+  rootOpts?: ExportRootSafetyOptions,
+): Promise<string> {
+  const rootErr = await assertSafeTargetDirRoot(targetDir, rootOpts);
+  if (rootErr) throw new Error(rootErr);
+  await fs.mkdir(targetDir, { recursive: true });
+  const postErr = await assertSafeTargetDirRoot(targetDir, rootOpts);
+  if (postErr) throw new Error(postErr);
+  return fs.realpath(targetDir);
+}
+
+async function writeFileNoFollow(
+  targetDir: string,
+  rel: string,
+  data: Buffer,
+  opts: {
+    exclusive: boolean;
+    rootOpts?: ExportRootSafetyOptions;
+  },
+): Promise<void> {
+  const safeRel = isSafeRelativeMarkerPath(rel);
+  if (!safeRel) {
+    throw new Error(`导出已拒绝：包含非法导出路径 (${rel})`);
+  }
+  const safetyErr = await assertSafeExportPaths(
+    targetDir,
+    [safeRel],
+    opts.rootOpts,
+  );
+  if (safetyErr) {
+    throw new Error(safetyErr);
+  }
+
+  const normTarget = path.resolve(targetDir);
+  const canonicalTarget = await ensureSafeTargetRootExists(
+    normTarget,
+    opts.rootOpts,
+  );
+
+  const parts = safeRel.split("/");
+  let cur = normTarget;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = path.join(cur, parts[i]);
+    try {
+      const st = await fs.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`导出已拒绝：目标父目录是符号链接 (${cur})`);
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`导出已拒绝：目标父路径不是目录 (${cur})`);
+      }
+    } catch (err) {
+      if (isErrnoCode(err, "ENOENT")) {
+        await fs.mkdir(cur);
+      } else {
+        throw err;
+      }
+    }
+    const realCur = await fs.realpath(cur);
+    if (realCur === canonicalTarget || !isInsideDir(canonicalTarget, realCur)) {
+      throw new Error(
+        `导出已拒绝：目标父目录解析到导出目录之外 (${cur} -> ${realCur})`,
+      );
+    }
+  }
+
+  const dstPath = path.join(normTarget, ...parts);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    (opts.exclusive ? fsConstants.O_EXCL : fsConstants.O_TRUNC) |
+    noFollow;
+
+  let handle: fs.FileHandle | null = null;
+  try {
+    handle = await fs.open(dstPath, flags, 0o644);
+    const fdStat = await handle.stat();
+    if (!fdStat.isFile()) {
+      throw new Error(`导出已拒绝：目标路径不是普通文件 (${dstPath})`);
+    }
+    let offset = 0;
+    while (offset < data.length) {
+      const { bytesWritten } = await handle.write(
+        data,
+        offset,
+        data.length - offset,
+        offset,
+      );
+      if (bytesWritten <= 0) {
+        throw new Error(`写入导出文件失败 (${dstPath})`);
+      }
+      offset += bytesWritten;
+    }
+  } catch (err) {
+    if (isErrnoCode(err, "ELOOP")) {
+      throw new Error(
+        `导出已拒绝：目标文件是符号链接 (${dstPath})，禁止跟随符号链接覆盖目标`,
+      );
+    }
+    throw err;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function copyStagedFilesSafely(
   stageDir: string,
   targetDir: string,
   relPaths: string[],
+  opts: {
+    exclusive: boolean;
+    rootOpts?: ExportRootSafetyOptions;
+  },
 ): Promise<void> {
-  await fs.mkdir(targetDir, { recursive: true });
+  const safetyErr = await assertSafeExportPaths(
+    targetDir,
+    relPaths,
+    opts.rootOpts,
+  );
+  if (safetyErr) {
+    throw new Error(safetyErr);
+  }
+  await ensureSafeTargetRootExists(targetDir, opts.rootOpts);
   for (const rel of relPaths) {
     const src = path.join(stageDir, ...rel.split("/"));
-    const dst = path.join(targetDir, ...rel.split("/"));
-    await fs.mkdir(path.dirname(dst), { recursive: true });
     const data = await fs.readFile(src);
-    // Kernel-enforced wx guarantees zero overwrite of any existing file
-    await fs.writeFile(dst, data, { flag: "wx" });
+    await writeFileNoFollow(targetDir, rel, data, opts);
   }
 }
 
@@ -359,15 +680,23 @@ export async function runWikiExport(params: {
   const allowOverwrite = Boolean(params.allowOverwrite);
   const forbiddenRoots = [params.rootPath, params.effectiveRoot];
 
-  // Mode 1: Whole-space export — stage first, check ownership/conflicts, NEVER pass --force unless confirmed
+  // Mode 1: Whole-space export — stage first, hard-reject symlinks/out-of-folder paths, check ownership/conflicts, write with O_NOFOLLOW
   if (params.mode === "whole") {
     const rawTarget =
       params.targetDirOverride?.trim() || savedConfig.defaultDir || "docs/wiki";
+    const selectedBaseDir = resolveExportTargetDir(params.rootPath, rawTarget);
     const resolvedDir = resolveExportTargetDir(params.rootPath, rawTarget, {
       splitByLanguage,
       language: params.effectiveLanguage,
     });
-    const validationErr = await validateExportTargetDir(resolvedDir, forbiddenRoots);
+    const rootOpts: ExportRootSafetyOptions = {
+      baseRoot: params.rootPath,
+      rawTargetDir: rawTarget,
+      selectedBaseDir,
+    };
+    const validationErr =
+      (await validateExportTargetDir(resolvedDir, forbiddenRoots)) ??
+      (await assertSafeTargetDirRoot(resolvedDir, rootOpts));
     if (validationErr) {
       return {
         ok: false,
@@ -426,6 +755,33 @@ export async function runWikiExport(params: {
       }
 
       const plannedFiles = await listRelativeFiles(tmpStageDir);
+
+      // Unconditional hard rejection of symlinks and out-of-folder destinations
+      // (applies both before AND after overwrite confirmation).
+      const safetyErr = await assertSafeExportPaths(
+        resolvedDir,
+        plannedFiles,
+        rootOpts,
+      );
+      if (safetyErr) {
+        return {
+          ok: false,
+          targetDir: resolvedDir,
+          message: safetyErr,
+          results: [
+            {
+              id: "whole",
+              label: "全部文档",
+              entryPrefix: "",
+              targetDir: resolvedDir,
+              ok: false,
+              entries: 0,
+              message: safetyErr,
+            },
+          ],
+        };
+      }
+
       const { conflicts, hasValidMarker } = await findExportConflicts(
         resolvedDir,
         plannedFiles,
@@ -453,92 +809,37 @@ export async function runWikiExport(params: {
         };
       }
 
-      const dirEmpty = await isDirEmptyOrMissing(resolvedDir);
-      await fs.mkdir(resolvedDir, { recursive: true });
-
-      if (dirEmpty || hasValidMarker) {
-        // Safe: empty dir or valid RepoWiki export dir.
-        // Only pass --force if user explicitly confirmed overwriting modified/unowned files.
-        const cliArgs = [
-          "-C",
-          params.effectiveRoot,
-          "export",
-          "--to",
-          resolvedDir,
-          "--format",
-          format,
-        ];
-        if (allowOverwrite && conflicts.length > 0) {
-          cliArgs.push("--force");
-        }
-        const res = await execRwiki(params.rwikiBinPath, cliArgs, {
-          timeoutMs: 30_000,
-          allowNonZero: true,
+      try {
+        const exclusive = !hasValidMarker && !allowOverwrite && conflicts.length === 0;
+        await copyStagedFilesSafely(tmpStageDir, resolvedDir, plannedFiles, {
+          exclusive,
+          rootOpts,
         });
-        if (res.exitCode !== 0) {
-          const msg = (res.stderr || res.stdout).trim() || "导出失败";
-          return {
-            ok: false,
-            targetDir: resolvedDir,
-            message: msg,
-            results: [
-              {
-                id: "whole",
-                label: "全部文档",
-                entryPrefix: "",
-                targetDir: resolvedDir,
-                ok: false,
-                entries: 0,
-                message: msg,
-              },
-            ],
-          };
-        }
-      } else if (conflicts.length === 0) {
-        // Non-empty directory with unrelated files (no conflicts): write exclusively with `wx`
-        await copyStagedFilesExclusively(tmpStageDir, resolvedDir, plannedFiles);
-      } else {
-        // User explicitly confirmed overwriting conflicting files in a non-marker directory
-        const res = await execRwiki(
-          params.rwikiBinPath,
-          [
-            "-C",
-            params.effectiveRoot,
-            "export",
-            "--to",
-            resolvedDir,
-            "--format",
-            format,
-            "--force",
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "导出写入失败";
+        return {
+          ok: false,
+          targetDir: resolvedDir,
+          message: msg,
+          results: [
+            {
+              id: "whole",
+              label: "全部文档",
+              entryPrefix: "",
+              targetDir: resolvedDir,
+              ok: false,
+              entries: 0,
+              message: msg,
+            },
           ],
-          { timeoutMs: 30_000, allowNonZero: true },
-        );
-        if (res.exitCode !== 0) {
-          const msg = (res.stderr || res.stdout).trim() || "导出失败";
-          return {
-            ok: false,
-            targetDir: resolvedDir,
-            message: msg,
-            results: [
-              {
-                id: "whole",
-                label: "全部文档",
-                entryPrefix: "",
-                targetDir: resolvedDir,
-                ok: false,
-                entries: 0,
-                message: msg,
-              },
-            ],
-          };
-        }
+        };
       }
 
       let exportedCount = 0;
       try {
         if (format === "json") {
           const jsonRaw = await fs.readFile(
-            path.join(resolvedDir, "knowledge.json"),
+            path.join(tmpStageDir, "knowledge.json"),
             "utf8",
           );
           const parsed = JSON.parse(jsonRaw) as ExportedJsonPayload;
@@ -547,7 +848,7 @@ export async function runWikiExport(params: {
             : 0;
         } else {
           const markerRaw = await fs.readFile(
-            path.join(resolvedDir, EXPORT_MARKER_NAME),
+            path.join(tmpStageDir, EXPORT_MARKER_NAME),
             "utf8",
           );
           const marker = JSON.parse(markerRaw) as ExportedJsonPayload;
@@ -672,39 +973,50 @@ export async function runWikiExport(params: {
     interface PlannedModuleWrite {
       rule: ModuleExportRule;
       resolvedDir: string;
+      rootOpts: ExportRootSafetyOptions;
       validationErr: string | null;
       filesToWrite: Array<{ rel: string; data: Buffer }>;
       entryCount: number;
       conflicts: string[];
+      hasValidMarker: boolean;
     }
 
     const plans: PlannedModuleWrite[] = [];
     const allConflicts: string[] = [];
 
-    // Phase 1: Plan every file & check ownership/conflicts BEFORE writing anything
+    // Phase 1: Plan every file, hard-reject symlinks/out-of-folder targets, & check conflicts BEFORE writing anything
     for (const rule of selectedRules) {
       const matchingMember = compositeInfo?.composite.members.find(
         (m) =>
           m.moduleName === rule.entryPrefix || `member-${m.id}` === rule.id,
       );
       const baseRoot = matchingMember?.sourcePath || params.rootPath;
+      const selectedBaseDir = resolveExportTargetDir(baseRoot, rule.targetDir);
       const resolvedDir = resolveExportTargetDir(baseRoot, rule.targetDir, {
         splitByLanguage,
         language: params.effectiveLanguage,
       });
-
-      const validationErr = await validateExportTargetDir(resolvedDir, [
-        ...forbiddenRoots,
+      const rootOpts: ExportRootSafetyOptions = {
         baseRoot,
-      ]);
+        rawTargetDir: rule.targetDir,
+        selectedBaseDir,
+      };
+
+      const validationErr =
+        (await validateExportTargetDir(resolvedDir, [
+          ...forbiddenRoots,
+          baseRoot,
+        ])) ?? (await assertSafeTargetDirRoot(resolvedDir, rootOpts));
       if (validationErr) {
         plans.push({
           rule,
           resolvedDir,
+          rootOpts,
           validationErr,
           filesToWrite: [],
           entryCount: 0,
           conflicts: [],
+          hasValidMarker: false,
         });
         continue;
       }
@@ -823,7 +1135,28 @@ export async function runWikiExport(params: {
         filesToWrite.push({ rel: EXPORT_MARKER_NAME, data: markerBuf });
       }
 
-      const { conflicts } = await findExportConflicts(
+      // Unconditional hard rejection of symlinks and out-of-folder destinations
+      // (applies both before AND after overwrite confirmation).
+      const safetyErr = await assertSafeExportPaths(
+        resolvedDir,
+        filesToWrite.map((f) => f.rel),
+        rootOpts,
+      );
+      if (safetyErr) {
+        plans.push({
+          rule,
+          resolvedDir,
+          rootOpts,
+          validationErr: safetyErr,
+          filesToWrite: [],
+          entryCount: 0,
+          conflicts: [],
+          hasValidMarker: false,
+        });
+        continue;
+      }
+
+      const { conflicts, hasValidMarker } = await findExportConflicts(
         resolvedDir,
         filesToWrite.map((f) => f.rel),
       );
@@ -832,11 +1165,34 @@ export async function runWikiExport(params: {
       plans.push({
         rule,
         resolvedDir,
+        rootOpts,
         validationErr: null,
         filesToWrite,
         entryCount,
         conflicts,
+        hasValidMarker,
       });
+    }
+
+    // Hard-reject immediately if any rule targets a forbidden, symlinked, or out-of-folder path
+    // (never offer overwrite confirmation and write zero files).
+    const firstHardErrPlan = plans.find((p) => p.validationErr !== null);
+    if (firstHardErrPlan) {
+      const results: WikiExportResultItem[] = plans.map((p) => ({
+        id: p.rule.id,
+        label: p.rule.label,
+        entryPrefix: p.rule.entryPrefix,
+        targetDir: p.resolvedDir,
+        ok: false,
+        entries: 0,
+        message: p.validationErr ?? "导出已中止：其他模块存在非法或符号链接目标路径",
+      }));
+      return {
+        ok: false,
+        targetDir: firstHardErrPlan.resolvedDir,
+        message: firstHardErrPlan.validationErr!,
+        results,
+      };
     }
 
     const uniqueConflicts = [...new Set(allConflicts)].sort();
@@ -848,9 +1204,8 @@ export async function runWikiExport(params: {
         targetDir: p.resolvedDir,
         ok: false,
         entries: 0,
-        message: p.validationErr
-          ? p.validationErr
-          : p.conflicts.length > 0
+        message:
+          p.conflicts.length > 0
             ? `存在 ${p.conflicts.length} 个冲突文件，已停止写入`
             : "等待覆盖确认",
       }));
@@ -864,10 +1219,42 @@ export async function runWikiExport(params: {
       };
     }
 
-    // Phase 2: Write files (all conflicts either empty or explicitly confirmed by user)
+    // Phase 2: Write files with O_NOFOLLOW (all paths verified safe, conflicts either empty or confirmed)
     const results: WikiExportResultItem[] = [];
     for (const plan of plans) {
-      if (plan.validationErr) {
+      try {
+        const safetyErr = await assertSafeExportPaths(
+          plan.resolvedDir,
+          plan.filesToWrite.map((f) => f.rel),
+          plan.rootOpts,
+        );
+        if (safetyErr) {
+          throw new Error(safetyErr);
+        }
+        await ensureSafeTargetRootExists(plan.resolvedDir, plan.rootOpts);
+        const exclusive =
+          !plan.hasValidMarker && !allowOverwrite && plan.conflicts.length === 0;
+        for (const file of plan.filesToWrite) {
+          await writeFileNoFollow(plan.resolvedDir, file.rel, file.data, {
+            exclusive,
+            rootOpts: plan.rootOpts,
+          });
+        }
+
+        results.push({
+          id: plan.rule.id,
+          label: plan.rule.label,
+          entryPrefix: plan.rule.entryPrefix,
+          targetDir: plan.resolvedDir,
+          ok: true,
+          entries: plan.entryCount,
+          message:
+            format === "json"
+              ? `已导出 ${plan.entryCount} 条 JSON 词条到 ${plan.resolvedDir}`
+              : `已导出 ${plan.entryCount} 篇文档到 ${plan.resolvedDir}`,
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "模块导出写入失败";
         results.push({
           id: plan.rule.id,
           label: plan.rule.label,
@@ -875,41 +1262,21 @@ export async function runWikiExport(params: {
           targetDir: plan.resolvedDir,
           ok: false,
           entries: 0,
-          message: plan.validationErr,
+          message: errMsg,
         });
-        continue;
       }
-
-      await fs.mkdir(plan.resolvedDir, { recursive: true });
-      for (const file of plan.filesToWrite) {
-        const dstPath = path.join(plan.resolvedDir, ...file.rel.split("/"));
-        await fs.mkdir(path.dirname(dstPath), { recursive: true });
-        await fs.writeFile(dstPath, file.data);
-      }
-
-      results.push({
-        id: plan.rule.id,
-        label: plan.rule.label,
-        entryPrefix: plan.rule.entryPrefix,
-        targetDir: plan.resolvedDir,
-        ok: true,
-        entries: plan.entryCount,
-        message:
-          format === "json"
-            ? `已导出 ${plan.entryCount} 条 JSON 词条到 ${plan.resolvedDir}`
-            : `已导出 ${plan.entryCount} 篇文档到 ${plan.resolvedDir}`,
-      });
     }
 
     const okCount = results.filter((r) => r.ok).length;
     const totalEntries = results.reduce((sum, r) => sum + r.entries, 0);
+    const firstFailed = results.find((r) => !r.ok);
     return {
       ok: okCount === results.length,
       targetDir: results[0]?.targetDir ?? "",
       message:
         okCount === results.length
           ? `已完成 ${okCount} 个模块导出（共 ${totalEntries} 篇文档）`
-          : `${okCount}/${results.length} 个模块导出成功`,
+          : firstFailed?.message || `${okCount}/${results.length} 个模块导出成功`,
       results,
     };
   } finally {
