@@ -27,7 +27,7 @@ RepoWiki 知识库插件将本地 `rwiki` CLI 集成到 Paseo 中，让你可以
 
 - 仅在守护进程宿主机上读取与管理所选项目、子仓库、Worktree 或组合工作区目录中的 `.rwiki` 文件，并调用本地 `rwiki` 可执行文件。配置同父目录组合 Wiki 时，会更新父目录 `.rwiki/config.yaml` 中的 `modules` 与未选同级目录 `exclude` 规则。
 - 辅助语言影子工作区、自定义项目/子空间/组合/导出规则注册表（`workspaces-registry.json`）以及跨路径组合增量镜像（`composite-wikis/`）均独立保存在 Paseo 插件数据目录（`~/.paseo/plugin-data/paseo-plugin-repowiki`）中；移除空间配置不会修改或删除你的源码仓库。
-- 仅在你主动执行导出时，将渲染后的 Markdown 或 JSON 输出到你指定的目标目录，并拒绝任何位于 `.rwiki/` 内部的目标路径。
+- 仅在你主动执行整库或按模块导出时，将渲染后的 Markdown 或 JSON 输出到你指定的目标目录，并拒绝任何位于 `.rwiki/` 内部的目标路径。导出前会核验 `rwiki-export.json` 中的 SHA-256 归属记录，拒绝覆盖非 RepoWiki 生成或已被本地修改的文件；仅在你核对具体冲突文件路径并明确确认后才会执行覆盖。
 - 启用自动同步时，仅将非密钥执行器参数（`base_url`、`model`、`protocol`、`api_key_env` 与运行预算）写入用户的 `rwiki` 配置文件，并通过 `rwiki config show` 校验。
 - 在 Paseo 设置中填写的可选 API 密钥仅保存在宿主机作用域的插件设置中，仅在执行生成或更新时通过子进程环境变量注入，绝不写入 `config.yaml`，并在捕获的运行日志中自动脱敏。
 - 网络请求仅发往你自行配置的模型接口或编码 Agent CLI、在你主动点击校验版 Release 安装/更新按钮时访问 `https://github.com/edynasty/RepoWiki/releases`，或在你单独确认 Go 源码安装弹窗后由 Go 工具链拉取源码模块。

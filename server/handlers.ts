@@ -1121,6 +1121,7 @@ export function createHandlers(
         formatOverride: input.format,
         splitByLanguageOverride: input.splitByLanguage,
         moduleRuleIds: input.moduleRuleIds,
+        allowOverwrite: Boolean(input.allowOverwrite),
       });
     },
 

@@ -55,12 +55,23 @@ export function ExportConfigModal({
   const [splitByLanguage, setSplitByLanguage] = useState(false);
   const [moduleExports, setModuleExports] = useState<ModuleExportRule[]>([]);
   const [lastResults, setLastResults] = useState<WikiExportResultItem[]>([]);
+  const [pendingOverwrite, setPendingOverwrite] = useState<{
+    mode: "whole" | "modules";
+    moduleRuleIds?: string[];
+    conflictingFiles: string[];
+  } | null>(null);
 
   const configQuery = useQuery({
     queryKey: ["repowiki", "export-config", rootPath],
     queryFn: () => getExportConfig({ rootPath }),
     enabled: open && Boolean(rootPath),
   });
+
+  useEffect(() => {
+    if (!open) {
+      setPendingOverwrite(null);
+    }
+  }, [open]);
 
   useEffect(() => {
     if (open && configQuery.data?.config) {
@@ -112,6 +123,7 @@ export function ExportConfigModal({
     mutationFn: async (opts: {
       mode: "whole" | "modules";
       moduleRuleIds?: string[];
+      allowOverwrite?: boolean;
     }) => {
       // Persist config first so module rules / defaultDir are always up-to-date
       const saved = await saveExportConfig({
@@ -129,13 +141,26 @@ export function ExportConfigModal({
         format,
         splitByLanguage,
         moduleRuleIds: opts.moduleRuleIds,
+        allowOverwrite: Boolean(opts.allowOverwrite),
       });
     },
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
       setLastResults(res.results ?? []);
       void queryClient.invalidateQueries({
         queryKey: ["repowiki", "export-config", rootPath],
       });
+      if (res.requiresConfirmation && (res.conflictingFiles?.length ?? 0) > 0) {
+        setPendingOverwrite({
+          mode: vars.mode,
+          moduleRuleIds: vars.moduleRuleIds,
+          conflictingFiles: res.conflictingFiles ?? [],
+        });
+        toast.show("目标目录存在冲突文件，请先核对并确认是否覆盖", {
+          variant: "warning",
+        });
+        return;
+      }
+      setPendingOverwrite(null);
       if (res.ok) {
         toast.show(res.message, { variant: "success" });
       } else {
@@ -210,6 +235,154 @@ export function ExportConfigModal({
       <Modal.Content>
         <ScrollView style={{ maxHeight: 580 }}>
           <View style={{ gap: 16, paddingBottom: 8 }}>
+            {/* Overwrite Confirmation Banner (shown only when target contains unowned/modified files) */}
+            {pendingOverwrite && (
+              <View
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusWarning,
+                  backgroundColor: theme.colors.surface1,
+                  gap: 10,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                  }}
+                >
+                  <Icon
+                    name="AlertTriangle"
+                    size={15}
+                    color={theme.colors.statusWarning}
+                  />
+                  <Text
+                    style={{
+                      flex: 1,
+                      fontSize: 13,
+                      fontWeight: "600",
+                      color: theme.colors.foreground,
+                    }}
+                  >
+                    确认覆盖以下 {pendingOverwrite.conflictingFiles.length} 个已有文件？
+                  </Text>
+                </View>
+
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    color: theme.colors.foregroundMuted,
+                    lineHeight: 17,
+                  }}
+                >
+                  以下文件并非由 RepoWiki 生成，或在上次导出后被本地修改过。本次导出尚未写入任何文件；请核对具体路径后再决定是否覆盖：
+                </Text>
+
+                <View
+                  style={{
+                    maxHeight: 160,
+                    padding: 8,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                    gap: 4,
+                  }}
+                >
+                  <ScrollView nestedScrollEnabled style={{ maxHeight: 144 }}>
+                    <View style={{ gap: 4 }}>
+                      {pendingOverwrite.conflictingFiles.map((filePath) => (
+                        <Text
+                          key={filePath}
+                          selectable
+                          style={{
+                            fontSize: 11.5,
+                            fontFamily: "monospace",
+                            color: theme.colors.statusWarning,
+                          }}
+                        >
+                          {filePath}
+                        </Text>
+                      ))}
+                    </View>
+                  </ScrollView>
+                </View>
+
+                <View
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "flex-end",
+                    gap: 8,
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="取消覆盖导出"
+                    onPress={() => setPendingOverwrite(null)}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 7,
+                      borderRadius: 7,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface2,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        color: theme.colors.foreground,
+                      }}
+                    >
+                      取消
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="确认覆盖以上文件并导出"
+                    disabled={exportMutation.isPending}
+                    onPress={() =>
+                      exportMutation.mutate({
+                        mode: pendingOverwrite.mode,
+                        moduleRuleIds: pendingOverwrite.moduleRuleIds,
+                        allowOverwrite: true,
+                      })
+                    }
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingHorizontal: 12,
+                      paddingVertical: 7,
+                      borderRadius: 7,
+                      backgroundColor: theme.colors.statusWarning,
+                      opacity: exportMutation.isPending ? 0.5 : 1,
+                    }}
+                  >
+                    <Icon
+                      name={exportMutation.isPending ? "Loader" : "AlertTriangle"}
+                      size={12}
+                      color={theme.colors.accentForeground}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "600",
+                        color: theme.colors.accentForeground,
+                      }}
+                    >
+                      {exportMutation.isPending
+                        ? "覆盖导出中..."
+                        : "确认覆盖以上文件并导出"}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
+
             {/* Section 1: Whole-space export */}
             <View
               style={{

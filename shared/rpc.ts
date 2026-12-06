@@ -365,12 +365,15 @@ export const wikiExportRpc = defineRpc({
     splitByLanguage: z.boolean().optional(),
     mode: z.enum(["whole", "modules"]).default("whole"),
     moduleRuleIds: z.array(z.string()).optional(),
+    allowOverwrite: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     targetDir: z.string(),
     message: z.string(),
     results: z.array(wikiExportResultItemSchema).optional(),
+    requiresConfirmation: z.boolean().optional(),
+    conflictingFiles: z.array(z.string()).optional(),
   }),
 });
 
