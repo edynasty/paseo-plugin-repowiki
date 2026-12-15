@@ -57,10 +57,10 @@ export const PASEO_PROVIDER_TO_RWIKI: Record<string, PaseoProviderMapping> = {
   },
   antigravity: {
     rwikiPreset: "agy",
-    supportsModel: false,
-    supportsReasoning: false,
+    supportsModel: true,
+    supportsReasoning: true,
   },
-  agy: { rwikiPreset: "agy", supportsModel: false, supportsReasoning: false },
+  agy: { rwikiPreset: "agy", supportsModel: true, supportsReasoning: true },
   cursor: {
     rwikiPreset: "cursor",
     supportsModel: false,
@@ -124,6 +124,8 @@ export const repowikiSettingsSchema = z.object({
   paseoProvider: z.string().default("codex"),
   paseoModel: z.string().default(""),
   paseoReasoningEffort: reasoningEffortSchema.default(""),
+  // Optional Antigravity Console account ID ("", "default", or profile ID) for antigravity/agy
+  agyAccount: z.string().default(""),
 
   // Direct API provider configuration
   providerPreset: providerPresetSchema.default("deepseek"),

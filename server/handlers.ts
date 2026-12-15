@@ -39,6 +39,7 @@ import type {
   wikiSearchRpc,
   wikiVerifyRpc,
 } from "../shared/rpc";
+import { listAntigravityAccounts } from "./agy-accounts";
 import {
   prepareCompositeForRun,
   removeCompositeSpace,
@@ -1264,7 +1265,15 @@ export function createHandlers(
       context: PluginHandlerContext,
     ): Promise<RpcOutput<typeof wikiPaseoProvidersRpc>> {
       try {
-        const snapshot = await context.paseo.providers.snapshot();
+        const [snapshot, agySnapshot] = await Promise.all([
+          context.paseo.providers.snapshot(),
+          listAntigravityAccounts().catch(() => ({
+            installed: false,
+            defaultAccountId: "default",
+            resolvedDefaultAccountId: "default",
+            accounts: [],
+          })),
+        ]);
         const entries = snapshot.entries ?? [];
 
         const providers: PaseoProviderEntry[] = await Promise.all(
@@ -1326,10 +1335,25 @@ export function createHandlers(
           return a.label.localeCompare(b.label);
         });
 
-        return { providers, error: null };
+        return {
+          providers,
+          agyAccountsInstalled: agySnapshot.installed,
+          agyDefaultAccountId: agySnapshot.resolvedDefaultAccountId,
+          agyAccounts: agySnapshot.accounts,
+          error: null,
+        };
       } catch (err) {
+        const agyFallback = await listAntigravityAccounts().catch(() => ({
+          installed: false,
+          defaultAccountId: "default",
+          resolvedDefaultAccountId: "default",
+          accounts: [],
+        }));
         return {
           providers: [],
+          agyAccountsInstalled: agyFallback.installed,
+          agyDefaultAccountId: agyFallback.resolvedDefaultAccountId,
+          agyAccounts: agyFallback.accounts,
           error: err instanceof Error ? err.message : String(err),
         };
       }

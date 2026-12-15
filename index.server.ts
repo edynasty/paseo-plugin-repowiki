@@ -53,6 +53,7 @@ function getExecutorSettingsFingerprint(values: Record<string, unknown>): string
     paseoProvider: values.paseoProvider,
     paseoModel: values.paseoModel,
     paseoReasoningEffort: values.paseoReasoningEffort,
+    agyAccount: values.agyAccount,
     providerPreset: values.providerPreset,
     protocol: values.protocol,
     baseUrl: values.baseUrl,

@@ -94,8 +94,20 @@ const zhMessages = {
       "{{label}}（映射 rwiki {{preset}}）复用本机 CLI 当前默认模型与登录态，无需单独指定模型名。",
 
     paseoReasoningLabel: "推理强度 (Thinking / Reasoning)",
-    paseoReasoningHint: "仅对 Codex / Oh My Pi 等支持推理强度的 Paseo Provider 生效",
+    paseoReasoningHint:
+      "对 Codex / Oh My Pi / Antigravity 等支持推理强度的 Paseo Provider 生效",
     reasoningDefault: "默认",
+
+    agyAccountLabel: "Antigravity 账号",
+    agyAccountHint:
+      "从 Antigravity Console 读取已配置账号，通过隔离 HOME 切换执行账号（不读取登录凭据）",
+    agyAccountDefaultOption: "跟随默认账号",
+    agyAccountFollowDefault: "跟随默认（{{current}}）",
+    agyAccountSystemPrefix: "系统账号 · ",
+    agyAccountUnavailableSuffix: "不可用",
+    agyQuickModelLabel: "Antigravity 模型目录",
+    agyQuickModelHint: "快速选择当前 Antigravity 可用模型，也可在下方输入框手动覆盖",
+    agyModelCustomOption: "自定义（{{model}}）",
 
     syncProvidersLabel: "同步 Paseo Provider 列表",
     syncProvidersHint:
@@ -301,8 +313,20 @@ const enMessages: MessageShape<typeof zhMessages> = {
 
     paseoReasoningLabel: "Thinking / Reasoning Effort",
     paseoReasoningHint:
-      "Applies to Paseo providers that support reasoning effort (e.g., Codex / Oh My Pi)",
+      "Applies to Paseo providers that support reasoning effort (e.g., Codex / Oh My Pi / Antigravity)",
     reasoningDefault: "Default",
+
+    agyAccountLabel: "Antigravity Account",
+    agyAccountHint:
+      "Uses accounts managed by Antigravity Console via isolated profile HOME (never reads credentials)",
+    agyAccountDefaultOption: "Follow Default Account",
+    agyAccountFollowDefault: "Follow Default ({{current}})",
+    agyAccountSystemPrefix: "System · ",
+    agyAccountUnavailableSuffix: "Unavailable",
+    agyQuickModelLabel: "Antigravity Model Catalog",
+    agyQuickModelHint:
+      "Pick an available Antigravity model, or enter a custom model ID below",
+    agyModelCustomOption: "Custom ({{model}})",
 
     syncProvidersLabel: "Sync Paseo Providers",
     syncProvidersHint:

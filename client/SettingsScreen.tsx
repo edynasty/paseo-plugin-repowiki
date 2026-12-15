@@ -97,6 +97,7 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
   const baseUrlRef = useRef<SettingsInputHandle | null>(null);
   const modelRef = useRef<SettingsInputHandle | null>(null);
   const apiKeyEnvRef = useRef<SettingsInputHandle | null>(null);
+  const agentModelRef = useRef<SettingsInputHandle | null>(null);
 
   const executorModeOptions = useMemo<
     readonly { label: string; value: ExecutorMode }[]
@@ -224,11 +225,84 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
   });
 
   const paseoProviders = paseoProvidersQuery.data?.providers ?? [];
+  const agyAccounts = paseoProvidersQuery.data?.agyAccounts ?? [];
+  const agyDefaultAccountId =
+    paseoProvidersQuery.data?.agyDefaultAccountId ?? "default";
 
   const selectedPaseoProvider = useMemo(
     () => paseoProviders.find((p) => p.id === draft.paseoProvider) ?? null,
     [paseoProviders, draft.paseoProvider],
   );
+
+  const antigravityProvider = useMemo(
+    () =>
+      paseoProviders.find(
+        (p) => p.id.toLowerCase() === "antigravity" || p.rwikiPreset === "agy",
+      ) ?? null,
+    [paseoProviders],
+  );
+
+  const agyAccountOptions = useMemo(() => {
+    const defaultAccount =
+      agyAccounts.find((a) => a.id === agyDefaultAccountId) ??
+      agyAccounts.find((a) => a.isDefault) ??
+      null;
+    const defaultDisplay = defaultAccount
+      ? defaultAccount.email || defaultAccount.label
+      : "";
+    const opts: { label: string; value: string }[] = [
+      {
+        value: "",
+        label: defaultDisplay
+          ? t("settings.agyAccountFollowDefault", { current: defaultDisplay })
+          : t("settings.agyAccountDefaultOption"),
+      },
+    ];
+    for (const acc of agyAccounts) {
+      const baseName =
+        acc.kind === "system"
+          ? `${t("settings.agyAccountSystemPrefix")}${acc.email || acc.label}`
+          : acc.email && acc.email !== acc.label
+            ? `${acc.label} (${acc.email})`
+            : acc.label;
+      const planSuffix = acc.planName ? ` · ${acc.planName}` : "";
+      const statusSuffix = !acc.usable
+        ? ` (${t("settings.agyAccountUnavailableSuffix")})`
+        : "";
+      opts.push({
+        value: acc.id,
+        label: `${baseName}${planSuffix}${statusSuffix}`,
+      });
+    }
+    if (draft.agyAccount && !opts.some((o) => o.value === draft.agyAccount)) {
+      opts.push({ value: draft.agyAccount, label: draft.agyAccount });
+    }
+    return opts;
+  }, [agyAccounts, agyDefaultAccountId, draft.agyAccount, t]);
+
+  const agyQuickModelOptions = useMemo(() => {
+    const opts: { label: string; value: string }[] = [
+      { label: t("settings.paseoModelDefaultOption"), value: "" },
+    ];
+    for (const m of antigravityProvider?.models ?? []) {
+      opts.push({
+        value: m.id,
+        label: m.isDefault
+          ? `${m.label}${t("settings.paseoModelSuffixDefault")}`
+          : m.label,
+      });
+    }
+    if (
+      draft.agentModel &&
+      !opts.some((o) => o.value === draft.agentModel)
+    ) {
+      opts.push({
+        value: "__custom__",
+        label: t("settings.agyModelCustomOption", { model: draft.agentModel }),
+      });
+    }
+    return opts;
+  }, [antigravityProvider, draft.agentModel, t]);
 
   const paseoProviderOptions = useMemo(() => {
     const opts = paseoProviders.map((p) => {
@@ -276,12 +350,26 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
     return opts;
   }, [selectedPaseoProvider, draft.paseoModel, t]);
 
+  const selectedPaseoModel = useMemo(
+    () =>
+      selectedPaseoProvider?.models.find(
+        (m) => m.id === draft.paseoModel || (!draft.paseoModel && m.isDefault),
+      ) ?? null,
+    [selectedPaseoProvider, draft.paseoModel],
+  );
+
+  const selectedPaseoModelSupportsReasoning = useMemo(() => {
+    if (!selectedPaseoProvider?.supportsReasoning) return false;
+    const providerDeclaresThinking = selectedPaseoProvider.models.some(
+      (m) => m.thinkingOptions.length > 0,
+    );
+    if (!providerDeclaresThinking || !selectedPaseoModel) return true;
+    return selectedPaseoModel.thinkingOptions.length > 0;
+  }, [selectedPaseoProvider, selectedPaseoModel]);
+
   const paseoReasoningOptions = useMemo(() => {
     const validIds = new Set(["low", "medium", "high", "xhigh", "max"]);
-    const selectedModel = selectedPaseoProvider?.models.find(
-      (m) => m.id === draft.paseoModel || (!draft.paseoModel && m.isDefault),
-    );
-    const dynamic = (selectedModel?.thinkingOptions ?? []).filter((tOpt) =>
+    const dynamic = (selectedPaseoModel?.thinkingOptions ?? []).filter((tOpt) =>
       validIds.has(tOpt.id.toLowerCase()),
     );
     if (dynamic.length === 0) return reasoningOptions;
@@ -292,7 +380,28 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
         value: tOpt.id.toLowerCase() as ReasoningEffort,
       })),
     ];
-  }, [selectedPaseoProvider, draft.paseoModel, reasoningOptions, t]);
+  }, [selectedPaseoModel, reasoningOptions, t]);
+
+  const agentReasoningOptions = useMemo(() => {
+    if (draft.agentPreset !== "agy" || !antigravityProvider) {
+      return reasoningOptions;
+    }
+    const validIds = new Set(["low", "medium", "high", "xhigh", "max"]);
+    const matched = antigravityProvider.models.find(
+      (m) => m.id === draft.agentModel || (!draft.agentModel && m.isDefault),
+    );
+    const dynamic = (matched?.thinkingOptions ?? []).filter((tOpt) =>
+      validIds.has(tOpt.id.toLowerCase()),
+    );
+    if (dynamic.length === 0) return reasoningOptions;
+    return [
+      { label: t("settings.reasoningDefault"), value: "" as ReasoningEffort },
+      ...dynamic.map((tOpt) => ({
+        label: tOpt.label,
+        value: tOpt.id.toLowerCase() as ReasoningEffort,
+      })),
+    ];
+  }, [draft.agentPreset, draft.agentModel, antigravityProvider, reasoningOptions, t]);
 
   const syncMutation = useMutation({
     mutationFn: (values: RepoWikiSettingsValues) =>
@@ -544,13 +653,54 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
                 }}
               />
 
+              {selectedPaseoProvider?.rwikiPreset === "agy" &&
+                (agyAccounts.length > 0 || Boolean(draft.agyAccount)) && (
+                  <SettingsSelect
+                    label={t("settings.agyAccountLabel")}
+                    hint={t("settings.agyAccountHint")}
+                    value={draft.agyAccount}
+                    options={agyAccountOptions}
+                    onValueChange={(value) => updateDraft("agyAccount", value)}
+                  />
+                )}
+
               {selectedPaseoProvider?.supportsModel ? (
                 <SettingsSelect
                   label={t("settings.paseoModelLabel")}
                   hint={t("settings.paseoModelHint")}
                   value={draft.paseoModel}
                   options={paseoModelOptions}
-                  onValueChange={(value) => updateDraft("paseoModel", value)}
+                  onValueChange={(value) => {
+                    const nextModel = selectedPaseoProvider.models.find(
+                      (m) => m.id === value || (!value && m.isDefault),
+                    );
+                    const allowedEfforts = new Set(
+                      (nextModel?.thinkingOptions ?? []).map((o) =>
+                        o.id.toLowerCase(),
+                      ),
+                    );
+                    setDraft((prev) => {
+                      const keepEffort =
+                        !prev.paseoReasoningEffort ||
+                        allowedEfforts.size === 0 ||
+                        allowedEfforts.has(prev.paseoReasoningEffort);
+                      const clearForNoThinking =
+                        Boolean(nextModel) &&
+                        nextModel!.thinkingOptions.length === 0 &&
+                        selectedPaseoProvider.models.some(
+                          (m) => m.thinkingOptions.length > 0,
+                        );
+                      return {
+                        ...prev,
+                        paseoModel: value,
+                        paseoReasoningEffort:
+                          clearForNoThinking || !keepEffort
+                            ? ""
+                            : prev.paseoReasoningEffort,
+                      };
+                    });
+                    setDirty(true);
+                  }}
                 />
               ) : selectedPaseoProvider?.rwikiPreset ? (
                 <SettingsRow
@@ -562,7 +712,7 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
                 />
               ) : null}
 
-              {selectedPaseoProvider?.supportsReasoning && (
+              {selectedPaseoModelSupportsReasoning && (
                 <SettingsSelect
                   label={t("settings.paseoReasoningLabel")}
                   hint={t("settings.paseoReasoningHint")}
@@ -681,7 +831,40 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
                 onValueChange={(value) => updateDraft("agentPreset", value)}
               />
 
+              {draft.agentPreset === "agy" &&
+                (agyAccounts.length > 0 || Boolean(draft.agyAccount)) && (
+                  <SettingsSelect
+                    label={t("settings.agyAccountLabel")}
+                    hint={t("settings.agyAccountHint")}
+                    value={draft.agyAccount}
+                    options={agyAccountOptions}
+                    onValueChange={(value) => updateDraft("agyAccount", value)}
+                  />
+                )}
+
+              {draft.agentPreset === "agy" &&
+                (antigravityProvider?.models.length ?? 0) > 0 && (
+                  <SettingsSelect
+                    label={t("settings.agyQuickModelLabel")}
+                    hint={t("settings.agyQuickModelHint")}
+                    value={
+                      agyQuickModelOptions.some(
+                        (o) => o.value === draft.agentModel,
+                      )
+                        ? draft.agentModel
+                        : "__custom__"
+                    }
+                    options={agyQuickModelOptions}
+                    onValueChange={(value) => {
+                      if (value === "__custom__") return;
+                      updateDraft("agentModel", value);
+                      agentModelRef.current?.replaceText(value);
+                    }}
+                  />
+                )}
+
               <SettingsInput
+                ref={agentModelRef}
                 label={t("settings.agentModelLabel")}
                 hint={t("settings.agentModelHint")}
                 initialValue={draft.agentModel}
@@ -689,22 +872,29 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
                 onChangeText={(text) => updateDraft("agentModel", text)}
               />
 
-              <SettingsInput
-                label={t("settings.agentProfileLabel")}
-                hint={t("settings.agentProfileHint")}
-                initialValue={draft.agentProfile}
-                placeholder={t("settings.agentModelPlaceholder")}
-                onChangeText={(text) => updateDraft("agentProfile", text)}
-              />
+              {(draft.agentPreset === "codex" ||
+                draft.agentPreset === "omp") && (
+                <SettingsInput
+                  label={t("settings.agentProfileLabel")}
+                  hint={t("settings.agentProfileHint")}
+                  initialValue={draft.agentProfile}
+                  placeholder={t("settings.agentModelPlaceholder")}
+                  onChangeText={(text) => updateDraft("agentProfile", text)}
+                />
+              )}
 
-              <SettingsSelect
-                label={t("settings.agentReasoningLabel")}
-                value={draft.agentReasoningEffort}
-                options={reasoningOptions}
-                onValueChange={(value) =>
-                  updateDraft("agentReasoningEffort", value)
-                }
-              />
+              {(draft.agentPreset === "codex" ||
+                draft.agentPreset === "omp" ||
+                draft.agentPreset === "agy") && (
+                <SettingsSelect
+                  label={t("settings.agentReasoningLabel")}
+                  value={draft.agentReasoningEffort}
+                  options={agentReasoningOptions}
+                  onValueChange={(value) =>
+                    updateDraft("agentReasoningEffort", value)
+                  }
+                />
+              )}
             </>
           )}
         </SettingsCard>

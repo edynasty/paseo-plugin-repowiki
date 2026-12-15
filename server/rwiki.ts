@@ -15,6 +15,7 @@ import {
   type RepoWikiSettingsValues,
 } from "../shared/settings";
 import type { WikiAction, WikiJobSnapshot } from "../shared/rpc";
+import { resolveAntigravityAccountEnv } from "./agy-accounts";
 
 export interface ResolvedBinary {
   available: boolean;
@@ -326,7 +327,10 @@ export function resolveEffectiveAgentProfile(settings: RepoWikiSettingsValues): 
   return null;
 }
 
-export function buildRwikiConfigYaml(settings: RepoWikiSettingsValues): string {
+export function buildRwikiConfigYaml(
+  settings: RepoWikiSettingsValues,
+  extraAgentEnv?: Record<string, string>,
+): string {
   const profileName = sanitizeProfileName(settings.profileName);
   const lines: string[] = [
     "# Managed by Paseo RepoWiki plugin (API keys are never written to this file).",
@@ -387,6 +391,15 @@ export function buildRwikiConfigYaml(settings: RepoWikiSettingsValues): string {
     }
     if (agent.reasoningEffort) {
       lines.push(`    reasoning_effort: ${yamlString(agent.reasoningEffort)}`);
+    }
+    const envEntries = Object.entries(extraAgentEnv ?? {}).filter(
+      ([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && v.length > 0,
+    );
+    if (envEntries.length > 0) {
+      lines.push("    env:");
+      for (const [k, v] of envEntries) {
+        lines.push(`      ${k}: ${yamlString(v)}`);
+      }
     }
     if (settings.contextTokens > 0) {
       lines.push(`    context_tokens: ${settings.contextTokens}`);
@@ -471,7 +484,12 @@ async function syncSettingsToRwikiConfigInternal(
 
   let yamlText: string;
   try {
-    yamlText = buildRwikiConfigYaml(settings);
+    let extraAgentEnv: Record<string, string> | undefined;
+    const effectiveAgent = resolveEffectiveAgentProfile(settings);
+    if (effectiveAgent?.preset === "agy") {
+      extraAgentEnv = await resolveAntigravityAccountEnv(settings.agyAccount);
+    }
+    yamlText = buildRwikiConfigYaml(settings, extraAgentEnv);
   } catch (err) {
     return {
       ok: false,
@@ -861,11 +879,34 @@ export class WikiJobManager {
         settings.executorMode === "agent" ||
         settings.executorMode === "paseo"
       ) {
-        if (settings.syncToRwikiConfig) {
-          args.push("--executor", profileName);
-        } else {
-          const agent = resolveEffectiveAgentProfile(settings);
-          if (!agent) {
+        const agent = resolveEffectiveAgentProfile(settings);
+        if (!agent) {
+          const failed: WikiJobSnapshot = {
+            jobId: `cfg-${Date.now()}`,
+            rootPath: input.rootPath,
+            action: input.action,
+            status: "failed",
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            exitCode: 2,
+            summary: `Paseo Provider "${settings.paseoProvider}" 不支持映射为 rwiki 执行器`,
+            outputTail:
+              "请在 Provider 设置中选择 codex / omp / antigravity / claude / opencode / cursor，或切换到 Direct API 模式。",
+          };
+          this.jobs.set(key, {
+            snapshot: failed,
+            child: null,
+            redactions: [],
+          });
+          return failed;
+        }
+
+        let agyAccountEnv: Record<string, string> = {};
+        if (agent.preset === "agy") {
+          try {
+            agyAccountEnv = await resolveAntigravityAccountEnv(settings.agyAccount);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
             const failed: WikiJobSnapshot = {
               jobId: `cfg-${Date.now()}`,
               rootPath: input.rootPath,
@@ -874,9 +915,8 @@ export class WikiJobManager {
               startedAt: new Date().toISOString(),
               finishedAt: new Date().toISOString(),
               exitCode: 2,
-              summary: `Paseo Provider "${settings.paseoProvider}" 不支持映射为 rwiki 执行器`,
-              outputTail:
-                "请在 Provider 设置中选择 codex / omp / antigravity / claude / opencode / cursor，或切换到 Direct API 模式。",
+              summary: msg,
+              outputTail: msg,
             };
             this.jobs.set(key, {
               snapshot: failed,
@@ -885,6 +925,33 @@ export class WikiJobManager {
             });
             return failed;
           }
+        }
+
+        if (settings.syncToRwikiConfig) {
+          if (agent.preset === "agy") {
+            const syncRes = await syncSettingsToRwikiConfig(settings);
+            if (!syncRes.ok) {
+              const failed: WikiJobSnapshot = {
+                jobId: `cfg-${Date.now()}`,
+                rootPath: input.rootPath,
+                action: input.action,
+                status: "failed",
+                startedAt: new Date().toISOString(),
+                finishedAt: new Date().toISOString(),
+                exitCode: 2,
+                summary: syncRes.message,
+                outputTail: syncRes.message,
+              };
+              this.jobs.set(key, {
+                snapshot: failed,
+                child: null,
+                redactions: [],
+              });
+              return failed;
+            }
+          }
+          args.push("--executor", profileName);
+        } else {
           args.push("--executor", `agent:${agent.preset}`);
           if (agent.model) {
             args.push("--model", agent.model);
@@ -892,6 +959,7 @@ export class WikiJobManager {
           if (agent.reasoningEffort) {
             args.push("--reasoning-effort", agent.reasoningEffort);
           }
+          Object.assign(extraEnv, agyAccountEnv);
         }
       }
     }

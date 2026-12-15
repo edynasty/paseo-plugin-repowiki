@@ -432,6 +432,21 @@ export const paseoProviderEntrySchema = z.object({
 
 export type PaseoProviderEntry = z.infer<typeof paseoProviderEntrySchema>;
 
+export const antigravityAccountOptionSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["system", "profile"]),
+  label: z.string(),
+  email: z.string(),
+  planName: z.string(),
+  status: z.string(),
+  usable: z.boolean(),
+  isDefault: z.boolean(),
+});
+
+export type AntigravityAccountOption = z.infer<
+  typeof antigravityAccountOptionSchema
+>;
+
 export const wikiPaseoProvidersRpc = defineRpc({
   name: "repowiki.paseo-providers",
   input: z.object({
@@ -439,6 +454,9 @@ export const wikiPaseoProvidersRpc = defineRpc({
   }),
   output: z.object({
     providers: z.array(paseoProviderEntrySchema),
+    agyAccountsInstalled: z.boolean().default(false),
+    agyDefaultAccountId: z.string().default("default"),
+    agyAccounts: z.array(antigravityAccountOptionSchema).default([]),
     error: z.string().nullable(),
   }),
 });
