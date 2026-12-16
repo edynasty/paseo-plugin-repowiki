@@ -97,6 +97,12 @@ export const wikiOverviewRpc = defineRpc({
     runs: z.array(wikiRunSummarySchema),
     activeRunId: z.string(),
     hooksMode: z.string(),
+    hooksAutoConfigured: z.boolean().optional(),
+    hooksAutoRunning: z.boolean().optional(),
+    hooksPendingEvents: z.number().int().optional(),
+    lastAutoOk: z.boolean().nullable().optional(),
+    lastAutoAt: z.string().nullable().optional(),
+    customPrompt: z.string().nullable().optional(),
     updatedAt: z.string().nullable(),
     error: z.string().nullable(),
   }),
@@ -221,9 +227,30 @@ export const wikiRunActionRpc = defineRpc({
     only: z.string().optional(),
     replanCatalog: z.boolean().optional(),
     autoGenerate: z.boolean().optional(),
+    customPrompt: z.string().max(16_384).optional(),
   }),
   output: wikiJobSnapshotSchema,
 });
+
+export function getDefaultGenerationPrompt(language: string): string {
+  const isZh = language.trim().toLowerCase().startsWith("zh");
+  if (isZh) {
+    return [
+      "请基于代码仓库的真实实现，为本项目规划清晰的多级 Wiki 目录并撰写高质量技术文档：",
+      "1. 目录规划：按逻辑层次划分 4-9 个一级章节（首章为项目总览与快速开始，多模块项目包含系统架构总览），大型子系统拆分为 2-4 级子目录。",
+      "2. 内容聚焦：紧扣核心架构、模块职责、关键数据结构、核心业务流程、对外接口、配置项与常见排障点，避免空泛套话。",
+      "3. 架构图表：在系统架构、模块边界和核心数据流章节中，附上基于真实代码符号的 Mermaid 图表。",
+      "4. 准确简洁：所有结论须基于真实代码与行号引用（path:start-end），单篇目标 300-1200 字，代码标识符保持原样。",
+    ].join("\n");
+  }
+  return [
+    "Plan a clean multi-level Wiki catalog and write grounded technical documentation based on this repository's actual source code:",
+    "1. Catalog Structure: Organize 4-9 logical top-level chapters (starting with Project Overview & Getting Started, plus System Architecture for multi-subsystem repos) and expand large subsystems into 2-4 levels.",
+    "2. Technical Focus: Cover core architecture, module responsibilities, key types/data flows, public interfaces, configuration keys, and common troubleshooting pitfalls—avoid filler or generic advice.",
+    "3. Diagrams: Include concise Mermaid diagrams grounded in real code symbols for architecture, module boundaries, and runtime flows.",
+    "4. Accuracy & Conciseness: Ground every claim in verified code citations (path:start-end), target 300-1200 words per entry, and keep code identifiers unchanged.",
+  ].join("\n");
+}
 
 export const wikiProgressTaskSchema = z.object({
   id: z.string(),
@@ -546,8 +573,23 @@ export const wikiRegistryGetRpc = defineRpc({
   input: z.object({}),
   output: z.object({
     customProjects: z.array(customProjectEntrySchema),
+    ignoredWorkspaces: z.array(z.string()).default([]),
     projectSpaces: z.record(z.string(), projectSpacesConfigSchema),
     exportConfigs: z.record(z.string(), spaceExportConfigSchema),
+  }),
+});
+
+export const wikiIgnoredWorkspacesSetRpc = defineRpc({
+  name: "repowiki.ignored-workspaces-set",
+  input: z.object({
+    rootPath: z.string().min(1),
+    ignored: z.boolean(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    ignored: z.boolean(),
+    rootPath: z.string(),
+    ignoredWorkspaces: z.array(z.string()),
   }),
 });
 
@@ -695,3 +737,445 @@ export const wikiExportConfigSaveRpc = defineRpc({
     config: spaceExportConfigSchema,
   }),
 });
+
+export const wikiHookEventSchema = z.object({
+  seq: z.number().int(),
+  time: z.string(),
+  event: z.string(),
+  head: z.string().optional(),
+  prev: z.string().optional(),
+  branch: z.string().optional(),
+  detail: z.string().optional(),
+  covered: z.boolean().default(false),
+});
+
+export type WikiHookEvent = z.infer<typeof wikiHookEventSchema>;
+
+export const wikiAutoRunRecordSchema = z.object({
+  time: z.string(),
+  ok: z.boolean(),
+  run: z.string().optional(),
+  published: z.number().int().default(0),
+  failed: z.number().int().default(0),
+  stopped: z.string().optional(),
+  error: z.string().optional(),
+  triggerEvent: z.string().optional(),
+  head: z.string().optional(),
+  branch: z.string().optional(),
+  durationSeconds: z.number().optional(),
+  executor: z.string().optional(),
+  model: z.string().optional(),
+  failedTasks: z.array(z.string()).default([]),
+});
+
+export type WikiAutoRunRecord = z.infer<typeof wikiAutoRunRecordSchema>;
+
+export const wikiTriggerHistoryRpc = defineRpc({
+  name: "repowiki.trigger-history",
+  input: z.object({
+    rootPath: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().nullable(),
+    hooksMode: z.string(),
+    complete: z.boolean(),
+    coversProject: z.boolean(),
+    autoUpdateConfigured: z.boolean(),
+    autoRunning: z.boolean(),
+    pendingEvents: z.number().int(),
+    hooksDir: z.string(),
+    stateDir: z.string(),
+    lastUpdateMark: z
+      .object({
+        seq: z.number().int(),
+        head: z.string().optional(),
+        time: z.string(),
+        by: z.string(),
+      })
+      .nullable(),
+    events: z.array(wikiHookEventSchema),
+    autoHistory: z.array(wikiAutoRunRecordSchema),
+    logTail: z.string(),
+  }),
+});
+
+export const wikiTriggerAutoUpdateRpc = defineRpc({
+  name: "repowiki.trigger-auto-update",
+  input: z.object({
+    rootPath: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    triggered: z.boolean(),
+    alreadyRunning: z.boolean(),
+    message: z.string(),
+  }),
+});
+
+export const wikiChatDiffLineSchema = z.object({
+  type: z.enum(["context", "add", "remove"]),
+  text: z.string(),
+});
+
+export type WikiChatDiffLine = z.infer<typeof wikiChatDiffLineSchema>;
+
+export const wikiChatProposalSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["edit_entry", "create_entry", "refresh_entry"]),
+  entryId: z.string(),
+  title: z.string(),
+  summary: z.string(),
+  status: z.enum(["pending", "applied", "discarded", "reverted"]),
+  diffLines: z.array(wikiChatDiffLineSchema),
+  addedLines: z.number().int().default(0),
+  removedLines: z.number().int().default(0),
+  appliedAt: z.string().nullable().default(null),
+  verifyOk: z.boolean().nullable().default(null),
+  verifyMessage: z.string().nullable().default(null),
+  canRevert: z.boolean().default(false),
+});
+
+export type WikiChatProposal = z.infer<typeof wikiChatProposalSchema>;
+
+export const wikiChatToolTraceSchema = z.object({
+  name: z.string(),
+  summary: z.string(),
+  ok: z.boolean(),
+});
+
+export type WikiChatToolTrace = z.infer<typeof wikiChatToolTraceSchema>;
+
+export const wikiChatSendRpc = defineRpc({
+  name: "repowiki.chat-send",
+  input: z.object({
+    sessionId: z.string().min(1).max(128),
+    rootPath: z.string().min(1),
+    language: z.string().optional(),
+    activeEntryId: z.string().nullable().optional(),
+    message: z.string().min(1).max(16_000),
+    autoApply: z.boolean().default(false),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    sessionId: z.string(),
+    reply: z.string(),
+    engine: z.string(),
+    model: z.string(),
+    toolTraces: z.array(wikiChatToolTraceSchema),
+    proposals: z.array(wikiChatProposalSchema),
+    error: z.string().nullable(),
+  }),
+});
+
+export const wikiChatProposalActionRpc = defineRpc({
+  name: "repowiki.chat-proposal-action",
+  input: z.object({
+    sessionId: z.string().min(1).max(128),
+    proposalId: z.string().min(1).max(128),
+    action: z.enum(["apply", "discard", "revert"]),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    proposal: wikiChatProposalSchema.nullable(),
+    message: z.string(),
+    refreshTriggered: z.boolean().optional(),
+  }),
+});
+
+export const wikiChatResetRpc = defineRpc({
+  name: "repowiki.chat-reset",
+  input: z.object({
+    sessionId: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
+export const wikiGithubSyncStatusRpc = defineRpc({
+  name: "repowiki.github-sync-status",
+  input: z.object({
+    rootPath: z.string().min(1),
+    probeRemote: z.boolean().optional(),
+  }),
+  output: z.object({
+    isGitRepo: z.boolean(),
+    remoteUrl: z.string(),
+    isGithubRemote: z.boolean(),
+    ownerRepo: z.string(),
+    wikiUrl: z.string(),
+    defaultBranch: z.string(),
+    workflowRelPath: z.string(),
+    workflowExists: z.boolean(),
+    workflowTracked: z.boolean(),
+    workflowDirty: z.boolean(),
+    uncommittedKnowledgeCount: z.number().int(),
+    wikiRepoInitialized: z.boolean().nullable(),
+    hasKnowledge: z.boolean(),
+    autoPushEnabled: z.boolean(),
+    lastPushAt: z.string().nullable(),
+    lastPushOk: z.boolean().nullable(),
+    lastPushMessage: z.string().nullable(),
+    lastPushPages: z.number().int().nullable(),
+  }),
+});
+
+export const wikiGithubSyncInstallRpc = defineRpc({
+  name: "repowiki.github-sync-install",
+  input: z.object({
+    rootPath: z.string().min(1),
+    branches: z.array(z.string()).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    workflowPath: z.string(),
+    workflowRelPath: z.string(),
+    branches: z.array(z.string()),
+    wikiUrl: z.string(),
+    message: z.string(),
+  }),
+});
+
+export const wikiGithubSyncPushRpc = defineRpc({
+  name: "repowiki.github-sync-push",
+  input: z.object({
+    rootPath: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    changed: z.boolean(),
+    pages: z.number().int(),
+    wikiUrl: z.string(),
+    wikiNotInitialized: z.boolean(),
+    message: z.string(),
+  }),
+});
+
+export const wikiGithubSyncAutoPushRpc = defineRpc({
+  name: "repowiki.github-sync-autopush",
+  input: z.object({
+    rootPath: z.string().min(1),
+    enabled: z.boolean(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    enabled: z.boolean(),
+  }),
+});
+
+export const wikiGithubPagesStatusRpc = defineRpc({
+  name: "repowiki.github-pages-status",
+  input: z.object({
+    rootPath: z.string().min(1),
+    probeRemote: z.boolean().optional(),
+  }),
+  output: z.object({
+    isGitRepo: z.boolean(),
+    remoteUrl: z.string(),
+    isGithubRemote: z.boolean(),
+    ownerRepo: z.string(),
+    defaultBranch: z.string(),
+    pagesBranch: z.string(),
+    expectedPagesUrl: z.string(),
+    pagesEnabled: z.boolean().nullable(),
+    pagesUrl: z.string(),
+    pagesSourceBranch: z.string().nullable(),
+    pagesBuildType: z.string().nullable(),
+    ghCliAvailable: z.boolean(),
+    ghAuthenticated: z.boolean(),
+    hasKnowledge: z.boolean(),
+    workflowRelPath: z.string(),
+    workflowExists: z.boolean(),
+    autoPublishEnabled: z.boolean(),
+    lastPublishAt: z.string().nullable(),
+    lastPublishOk: z.boolean().nullable(),
+    lastPublishUrl: z.string().nullable(),
+    lastPublishMessage: z.string().nullable(),
+    lastPublishPages: z.number().int().nullable(),
+  }),
+});
+
+export const wikiGithubPagesPublishRpc = defineRpc({
+  name: "repowiki.github-pages-publish",
+  input: z.object({
+    rootPath: z.string().min(1),
+    branch: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    changed: z.boolean(),
+    pages: z.number().int(),
+    pagesUrl: z.string(),
+    apiEnabled: z.boolean(),
+    alreadyEnabled: z.boolean(),
+    message: z.string(),
+  }),
+});
+
+export const wikiGithubPagesAutoPublishRpc = defineRpc({
+  name: "repowiki.github-pages-autopublish",
+  input: z.object({
+    rootPath: z.string().min(1),
+    enabled: z.boolean(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    enabled: z.boolean(),
+  }),
+});
+
+export const wikiGithubPagesInstallWorkflowRpc = defineRpc({
+  name: "repowiki.github-pages-install-workflow",
+  input: z.object({
+    rootPath: z.string().min(1),
+    branches: z.array(z.string()).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    workflowPath: z.string(),
+    workflowRelPath: z.string(),
+    branches: z.array(z.string()),
+    pagesUrl: z.string(),
+    message: z.string(),
+  }),
+});
+
+export const wikiStatsCategorySchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  articles: z.number().int(),
+  chars: z.number().int(),
+  bytes: z.number().int(),
+});
+
+export const wikiStatsTopArticleSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  chars: z.number().int(),
+  lines: z.number().int(),
+  mermaidCount: z.number().int(),
+});
+
+export const wikiStatsModelRowSchema = z.object({
+  model: z.string(),
+  reasoningEffort: z.string(),
+  executor: z.string(),
+  runs: z.number().int(),
+  published: z.number().int(),
+  failed: z.number().int(),
+  seconds: z.number(),
+  promptTokens: z.number().int(),
+  cachedTokens: z.number().int(),
+  uncachedInputTokens: z.number().int(),
+  completionTokens: z.number().int(),
+  reasoningTokens: z.number().int(),
+  totalTokens: z.number().int(),
+  cacheHitRate: z.number().nullable(),
+  outputTokensPerSec: z.number().nullable(),
+});
+
+export const wikiStatsRunRowSchema = z.object({
+  runId: z.string(),
+  operation: z.string(),
+  status: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+  seconds: z.number(),
+  executor: z.string(),
+  requestedModel: z.string(),
+  observedModel: z.string(),
+  reasoningEffort: z.string(),
+  concurrency: z.number().int(),
+  planned: z.number().int(),
+  published: z.number().int(),
+  failed: z.number().int(),
+  promptTokens: z.number().int(),
+  cachedTokens: z.number().int(),
+  uncachedInputTokens: z.number().int(),
+  completionTokens: z.number().int(),
+  reasoningTokens: z.number().int(),
+  totalTokens: z.number().int(),
+  cacheHitRate: z.number().nullable(),
+  cacheTelemetry: z.string(),
+  innerTurns: z.number().int(),
+  toolCalls: z.number().int(),
+  outputTokensPerSec: z.number().nullable(),
+});
+
+export const wikiStatsRpc = defineRpc({
+  name: "repowiki.stats",
+  input: z.object({
+    rootPath: z.string().min(1),
+    language: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    rootPath: z.string(),
+    language: z.string(),
+    generatedAt: z.string(),
+    configured: z.object({
+      executor: z.string(),
+      model: z.string(),
+      reasoningEffort: z.string(),
+      concurrency: z.number().int(),
+    }),
+    content: z.object({
+      totalArticles: z.number().int(),
+      freshArticles: z.number().int(),
+      staleArticles: z.number().int(),
+      unknownArticles: z.number().int(),
+      invalidArticles: z.number().int(),
+      totalChars: z.number().int(),
+      totalWords: z.number().int(),
+      totalLines: z.number().int(),
+      totalBytes: z.number().int(),
+      avgCharsPerArticle: z.number().int(),
+      mermaidCount: z.number().int(),
+      codeBlockCount: z.number().int(),
+      citationCount: z.number().int(),
+      latestUpdatedAt: z.string().nullable(),
+      coverage: z
+        .object({
+          codeFiles: z.number().int(),
+          coveredFiles: z.number().int(),
+          percent: z.number().int(),
+        })
+        .nullable(),
+      categories: z.array(wikiStatsCategorySchema),
+      topArticles: z.array(wikiStatsTopArticleSchema),
+    }),
+    tokens: z.object({
+      totalRuns: z.number().int(),
+      completedRuns: z.number().int(),
+      failedRuns: z.number().int(),
+      activeRuns: z.number().int(),
+      totalPublished: z.number().int(),
+      totalFailedTasks: z.number().int(),
+      totalSeconds: z.number(),
+      totalPromptTokens: z.number().int(),
+      totalCachedTokens: z.number().int(),
+      totalCacheWriteTokens: z.number().int(),
+      totalUncachedInputTokens: z.number().int(),
+      totalCompletionTokens: z.number().int(),
+      totalReasoningTokens: z.number().int(),
+      totalTokens: z.number().int(),
+      totalInnerTurns: z.number().int(),
+      totalToolCalls: z.number().int(),
+      overallCacheHitRate: z.number().nullable(),
+      measuredRuns: z.number().int(),
+      unmeasuredRuns: z.number().int(),
+    }),
+    speed: z.object({
+      outputTokensPerSec: z.number().nullable(),
+      totalTokensPerSec: z.number().nullable(),
+      avgSecondsPerArticle: z.number().nullable(),
+      articlesPerHour: z.number().nullable(),
+      charsPerMinute: z.number().nullable(),
+    }),
+    models: z.array(wikiStatsModelRowSchema),
+    recentRuns: z.array(wikiStatsRunRowSchema),
+  }),
+});
+
+export type WikiStatsOutput = z.infer<typeof wikiStatsRpc.output>;

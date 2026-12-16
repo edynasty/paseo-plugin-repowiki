@@ -11,11 +11,44 @@ import type {
   SpaceExportConfig,
 } from "../shared/rpc";
 
+export interface GithubWikiSyncRecord {
+  autoPush: boolean;
+  lastPushAt: string | null;
+  lastPushOk: boolean | null;
+  lastPushMessage: string | null;
+  lastPushPages: number | null;
+  autoPublishPages: boolean;
+  lastPagesAt: string | null;
+  lastPagesOk: boolean | null;
+  lastPagesUrl: string | null;
+  lastPagesMessage: string | null;
+  lastPagesCount: number | null;
+}
+
+function emptyGithubWikiSyncRecord(): GithubWikiSyncRecord {
+  return {
+    autoPush: false,
+    lastPushAt: null,
+    lastPushOk: null,
+    lastPushMessage: null,
+    lastPushPages: null,
+    autoPublishPages: false,
+    lastPagesAt: null,
+    lastPagesOk: null,
+    lastPagesUrl: null,
+    lastPagesMessage: null,
+    lastPagesCount: null,
+  };
+}
+
 export interface WorkspaceRegistryData {
   version: 1;
   customProjects: CustomProjectEntry[];
+  ignoredWorkspaces: string[];
   projectSpaces: Record<string, ProjectSpacesConfig>;
   exportConfigs: Record<string, SpaceExportConfig>;
+  customPrompts: Record<string, string>;
+  githubWikiSync: Record<string, GithubWikiSyncRecord>;
 }
 
 const SKIP_SCAN_DIRS = new Set([
@@ -255,8 +288,11 @@ function emptyRegistry(): WorkspaceRegistryData {
   return {
     version: 1,
     customProjects: [],
+    ignoredWorkspaces: [],
     projectSpaces: {},
     exportConfigs: {},
+    customPrompts: {},
+    githubWikiSync: {},
   };
 }
 
@@ -295,6 +331,21 @@ async function withRegistryLock<T>(fn: () => Promise<T>): Promise<T> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function sanitizeIgnoredWorkspaces(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim().replace(/[\\/]+$/, "") || (item.trim() ? "/" : "");
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  out.sort((a, b) => a.localeCompare(b));
+  return out;
 }
 
 function sanitizeCustomProjects(raw: unknown): CustomProjectEntry[] {
@@ -435,6 +486,56 @@ function sanitizeExportConfigs(
   return out;
 }
 
+function sanitizeCustomPrompts(raw: unknown): Record<string, string> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k.trim() || typeof v !== "string") continue;
+    const trimmed = v.trim();
+    if (trimmed) {
+      out[k] = trimmed.slice(0, 16_384);
+    }
+  }
+  return out;
+}
+
+function sanitizeGithubWikiSync(
+  raw: unknown,
+): Record<string, GithubWikiSyncRecord> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, GithubWikiSyncRecord> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k.trim() || !isRecord(v)) continue;
+    out[k] = {
+      autoPush: Boolean(v.autoPush),
+      lastPushAt: typeof v.lastPushAt === "string" ? v.lastPushAt : null,
+      lastPushOk: typeof v.lastPushOk === "boolean" ? v.lastPushOk : null,
+      lastPushMessage:
+        typeof v.lastPushMessage === "string"
+          ? v.lastPushMessage.slice(0, 1000)
+          : null,
+      lastPushPages:
+        typeof v.lastPushPages === "number" && Number.isFinite(v.lastPushPages)
+          ? Math.max(0, Math.round(v.lastPushPages))
+          : null,
+      autoPublishPages: Boolean(v.autoPublishPages),
+      lastPagesAt: typeof v.lastPagesAt === "string" ? v.lastPagesAt : null,
+      lastPagesOk: typeof v.lastPagesOk === "boolean" ? v.lastPagesOk : null,
+      lastPagesUrl:
+        typeof v.lastPagesUrl === "string" ? v.lastPagesUrl.slice(0, 500) : null,
+      lastPagesMessage:
+        typeof v.lastPagesMessage === "string"
+          ? v.lastPagesMessage.slice(0, 1000)
+          : null,
+      lastPagesCount:
+        typeof v.lastPagesCount === "number" && Number.isFinite(v.lastPagesCount)
+          ? Math.max(0, Math.round(v.lastPagesCount))
+          : null,
+    };
+  }
+  return out;
+}
+
 async function readRegistryUnlocked(): Promise<WorkspaceRegistryData> {
   const filePath = getRegistryFilePath();
   try {
@@ -443,8 +544,11 @@ async function readRegistryUnlocked(): Promise<WorkspaceRegistryData> {
     return {
       version: 1,
       customProjects: sanitizeCustomProjects(parsed.customProjects),
+      ignoredWorkspaces: sanitizeIgnoredWorkspaces(parsed.ignoredWorkspaces),
       projectSpaces: sanitizeProjectSpaces(parsed.projectSpaces),
       exportConfigs: sanitizeExportConfigs(parsed.exportConfigs),
+      customPrompts: sanitizeCustomPrompts(parsed.customPrompts),
+      githubWikiSync: sanitizeGithubWikiSync(parsed.githubWikiSync),
     };
   } catch {
     return emptyRegistry();
@@ -461,6 +565,117 @@ async function writeRegistryUnlocked(data: WorkspaceRegistryData): Promise<void>
 
 export async function readWorkspaceRegistry(): Promise<WorkspaceRegistryData> {
   return withRegistryLock(() => readRegistryUnlocked());
+}
+
+function makeCustomPromptKey(canonicalRoot: string, language: string): string {
+  const lang = language.trim() || "default";
+  return `${canonicalRoot}::${lang}`;
+}
+
+export async function getCustomGenerationPrompt(
+  rootPath: string,
+  language: string,
+): Promise<string | null> {
+  if (!rootPath.trim()) return null;
+  const canonical = await canonicalizeDir(rootPath);
+  const reg = await readWorkspaceRegistry();
+  const val = reg.customPrompts[makeCustomPromptKey(canonical, language)];
+  return val?.trim() ? val : null;
+}
+
+export async function setCustomGenerationPrompt(
+  rootPath: string,
+  language: string,
+  prompt: string,
+): Promise<void> {
+  if (!rootPath.trim()) return;
+  const canonical = await canonicalizeDir(rootPath);
+  const key = makeCustomPromptKey(canonical, language);
+  const trimmed = prompt.trim().slice(0, 16_384);
+  await updateWorkspaceRegistry((data) => {
+    if (trimmed) {
+      data.customPrompts[key] = trimmed;
+    } else {
+      delete data.customPrompts[key];
+    }
+  });
+}
+
+export async function getGithubWikiSyncRecord(
+  rootPath: string,
+): Promise<GithubWikiSyncRecord> {
+  if (!rootPath.trim()) {
+    return emptyGithubWikiSyncRecord();
+  }
+  const canonical = await canonicalizeDir(rootPath);
+  const reg = await readWorkspaceRegistry();
+  return reg.githubWikiSync[canonical] ?? emptyGithubWikiSyncRecord();
+}
+
+export async function setGithubWikiAutoPush(
+  rootPath: string,
+  enabled: boolean,
+): Promise<boolean> {
+  if (!rootPath.trim()) return false;
+  const canonical = await canonicalizeDir(rootPath);
+  await updateWorkspaceRegistry((data) => {
+    const prev = data.githubWikiSync[canonical] ?? emptyGithubWikiSyncRecord();
+    data.githubWikiSync[canonical] = { ...prev, autoPush: Boolean(enabled) };
+  });
+  return Boolean(enabled);
+}
+
+export async function recordGithubWikiPushResult(
+  rootPath: string,
+  result: { ok: boolean; message: string; pages: number | null },
+): Promise<void> {
+  if (!rootPath.trim()) return;
+  const canonical = await canonicalizeDir(rootPath);
+  await updateWorkspaceRegistry((data) => {
+    const prev = data.githubWikiSync[canonical] ?? emptyGithubWikiSyncRecord();
+    data.githubWikiSync[canonical] = {
+      ...prev,
+      lastPushAt: new Date().toISOString(),
+      lastPushOk: result.ok,
+      lastPushMessage: result.message.slice(0, 1000),
+      lastPushPages: result.pages,
+    };
+  });
+}
+
+export async function setGithubPagesAutoPublish(
+  rootPath: string,
+  enabled: boolean,
+): Promise<boolean> {
+  if (!rootPath.trim()) return false;
+  const canonical = await canonicalizeDir(rootPath);
+  await updateWorkspaceRegistry((data) => {
+    const prev = data.githubWikiSync[canonical] ?? emptyGithubWikiSyncRecord();
+    data.githubWikiSync[canonical] = {
+      ...prev,
+      autoPublishPages: Boolean(enabled),
+    };
+  });
+  return Boolean(enabled);
+}
+
+export async function recordGithubPagesPublishResult(
+  rootPath: string,
+  result: { ok: boolean; url: string | null; message: string; pages: number | null },
+): Promise<void> {
+  if (!rootPath.trim()) return;
+  const canonical = await canonicalizeDir(rootPath);
+  await updateWorkspaceRegistry((data) => {
+    const prev = data.githubWikiSync[canonical] ?? emptyGithubWikiSyncRecord();
+    data.githubWikiSync[canonical] = {
+      ...prev,
+      lastPagesAt: new Date().toISOString(),
+      lastPagesOk: result.ok,
+      lastPagesUrl: result.url ? result.url.slice(0, 500) : prev.lastPagesUrl,
+      lastPagesMessage: result.message.slice(0, 1000),
+      lastPagesCount: result.pages,
+    };
+  });
 }
 
 export async function updateWorkspaceRegistry<T>(
@@ -532,6 +747,67 @@ export async function removeCustomProject(
     reg.customProjects = reg.customProjects.filter((p) => p.id !== id);
   });
   return { ok: true, customProjects: data.customProjects };
+}
+
+export async function setWorkspaceIgnored(
+  rootPath: string,
+  ignored: boolean,
+): Promise<{
+  ok: boolean;
+  ignored: boolean;
+  rootPath: string;
+  ignoredWorkspaces: string[];
+}> {
+  const rawTrimmed = rootPath.trim();
+  if (!rawTrimmed) {
+    const reg = await readWorkspaceRegistry();
+    return {
+      ok: false,
+      ignored: false,
+      rootPath: "",
+      ignoredWorkspaces: reg.ignoredWorkspaces,
+    };
+  }
+  const canonical = await canonicalizeDir(rawTrimmed);
+  const resolved = path.resolve(rawTrimmed.replace(/^~(?=$|[\\/])/, os.homedir()));
+  const { data } = await updateWorkspaceRegistry((reg) => {
+    const next = new Set(reg.ignoredWorkspaces);
+    if (ignored) {
+      next.add(canonical);
+    } else {
+      next.delete(canonical);
+      next.delete(resolved);
+      next.delete(rawTrimmed);
+    }
+    reg.ignoredWorkspaces = [...next].sort((a, b) => a.localeCompare(b));
+  });
+  return {
+    ok: true,
+    ignored: Boolean(ignored),
+    rootPath: canonical,
+    ignoredWorkspaces: data.ignoredWorkspaces,
+  };
+}
+
+export async function isWorkspaceIgnored(
+  candidatePath: string | undefined,
+): Promise<boolean> {
+  const raw = candidatePath?.trim();
+  if (!raw) return false;
+  const reg = await readWorkspaceRegistry();
+  if (reg.ignoredWorkspaces.length === 0) return false;
+  const canonical = await canonicalizeDir(raw);
+  const resolved = path.resolve(raw.replace(/^~(?=$|[\\/])/, os.homedir()));
+  for (const ignored of reg.ignoredWorkspaces) {
+    if (
+      ignored === canonical ||
+      ignored === resolved ||
+      isInsideDir(ignored, canonical)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function upsertProjectSpaceFolders(

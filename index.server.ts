@@ -4,6 +4,9 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { repowikiSettings } from "./shared/settings";
 import {
   wikiCancelJobRpc,
+  wikiChatProposalActionRpc,
+  wikiChatResetRpc,
+  wikiChatSendRpc,
   wikiConfigInspectRpc,
   wikiConfigSyncRpc,
   wikiCustomProjectsRemoveRpc,
@@ -11,7 +14,16 @@ import {
   wikiExportConfigGetRpc,
   wikiExportConfigSaveRpc,
   wikiExportRpc,
+  wikiGithubPagesAutoPublishRpc,
+  wikiGithubPagesInstallWorkflowRpc,
+  wikiGithubPagesPublishRpc,
+  wikiGithubPagesStatusRpc,
+  wikiGithubSyncAutoPushRpc,
+  wikiGithubSyncInstallRpc,
+  wikiGithubSyncPushRpc,
+  wikiGithubSyncStatusRpc,
   wikiHooksToggleRpc,
+  wikiIgnoredWorkspacesSetRpc,
   wikiInstallRwikiRpc,
   wikiJobStatusRpc,
   wikiOverviewRpc,
@@ -27,10 +39,27 @@ import {
   wikiRunActionRpc,
   wikiScanDirectoriesRpc,
   wikiSearchRpc,
+  wikiStatsRpc,
+  wikiTriggerAutoUpdateRpc,
+  wikiTriggerHistoryRpc,
   wikiVerifyRpc,
 } from "./shared/rpc";
 import { createHandlers } from "./server/handlers";
-import { syncSettingsToRwikiConfig, WikiJobManager } from "./server/rwiki";
+import { publishGithubPagesNow } from "./server/github-pages-sync";
+import { pushGithubWikiNow } from "./server/github-wiki-sync";
+import {
+  getDefaultSettings,
+  syncSettingsToRwikiConfig,
+  WikiJobManager,
+} from "./server/rwiki";
+import {
+  getGithubWikiSyncRecord,
+  isWorkspaceIgnored,
+} from "./server/workspace-registry";
+import {
+  WIKI_CHAT_SYSTEM_PROMPT,
+  WikiChatManager,
+} from "./server/wiki-chat";
 
 async function hasKnowledgeDir(cwd: string | undefined): Promise<boolean> {
   if (!cwd) return false;
@@ -78,7 +107,33 @@ function getExecutorSettingsFingerprint(values: Record<string, unknown>): string
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(repowikiSettings);
   const jobManager = new WikiJobManager();
+  jobManager.setOnJobSucceeded(async ({ rootPath, effectiveRoot, action }) => {
+    if (action !== "generate" && action !== "update") return;
+    // Only auto-push primary repository workspace (not secondary language mirrors)
+    if (path.resolve(rootPath) !== path.resolve(effectiveRoot)) return;
+    const syncRec = await getGithubWikiSyncRecord(rootPath);
+    if (syncRec.autoPush) {
+      const res = await pushGithubWikiNow(rootPath);
+      if (!res.ok) {
+        console.error(
+          `[paseo-plugin-repowiki] GitHub Wiki auto-push failed (${rootPath}): ${res.message}`,
+        );
+      }
+    }
+    if (syncRec.autoPublishPages) {
+      const res = await publishGithubPagesNow(rootPath);
+      if (!res.ok) {
+        console.error(
+          `[paseo-plugin-repowiki] GitHub Pages auto-publish failed (${rootPath}): ${res.message}`,
+        );
+      }
+    }
+  });
   const handlers = createHandlers(settings, jobManager);
+  const chatManager = new WikiChatManager(async () => {
+    const state = await settings.read();
+    return state.status === "ready" ? state.values : getDefaultSettings();
+  }, jobManager);
 
   // Do not silently overwrite ~/.config/rwiki/config.yaml on initial plugin startup;
   // only sync when the user changes executor-related settings after initial hydration.
@@ -106,14 +161,36 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  // Agent citation hook ("智能体引用"): when enabled and the repository has .rwiki/knowledge,
-  // inform coding agents concisely that RepoWiki is available.
+  // 1) Attach RepoWiki edit tools + system prompt to hidden Wiki Chat background agents.
+  // 2) Agent citation hook ("智能体引用"): when enabled and the repository has .rwiki/knowledge,
+  //    inform foreground coding agents concisely that RepoWiki is available.
   const unhookAgentOpen = server.addHook("agent.open.before", async ({ request }) => {
+    const chatMeta = request.metadata?.["repowiki.chat"];
+    if (
+      request.background &&
+      chatMeta &&
+      typeof chatMeta === "object" &&
+      !Array.isArray(chatMeta) &&
+      typeof (chatMeta as Record<string, unknown>).sessionId === "string"
+    ) {
+      const sessionId = (chatMeta as Record<string, unknown>).sessionId as string;
+      const wikiTools = chatManager.createAgentTools(sessionId);
+      return {
+        ...request,
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          WIKI_CHAT_SYSTEM_PROMPT,
+        ],
+        tools: [...(request.tools ?? []), ...wikiTools],
+      };
+    }
+
     if (request.background) return;
     const state = await settings.read();
     const enabled =
       state.status === "ready" ? state.values.agentCitationEnabled : true;
     if (!enabled) return;
+    if (await isWorkspaceIgnored(request.cwd)) return;
     if (!(await hasKnowledgeDir(request.cwd))) return;
     return {
       ...request,
@@ -136,9 +213,26 @@ export default function contribute(server: PluginServerContext) {
   server.handle(wikiConfigSyncRpc, handlers.configSync);
   server.handle(wikiExportRpc, handlers.exportWiki);
   server.handle(wikiHooksToggleRpc, handlers.hooksToggle);
+  server.handle(wikiTriggerHistoryRpc, handlers.triggerHistory);
+  server.handle(wikiTriggerAutoUpdateRpc, handlers.triggerAutoUpdate);
+  server.handle(wikiChatSendRpc, (input, ctx) =>
+    chatManager.sendMessage(input, ctx.paseo),
+  );
+  server.handle(wikiChatProposalActionRpc, (input) =>
+    chatManager.handleProposalAction(
+      input.sessionId,
+      input.proposalId,
+      input.action,
+    ),
+  );
+  server.handle(wikiChatResetRpc, async (input, ctx) => {
+    await chatManager.resetSession(input.sessionId, ctx.paseo);
+    return { ok: true };
+  });
   server.handle(wikiInstallRwikiRpc, handlers.installRwiki);
   server.handle(wikiPaseoProvidersRpc, handlers.paseoProviders);
   server.handle(wikiRegistryGetRpc, handlers.registryGet);
+  server.handle(wikiIgnoredWorkspacesSetRpc, handlers.ignoredWorkspacesSet);
   server.handle(wikiCustomProjectsUpsertRpc, handlers.customProjectsUpsert);
   server.handle(wikiCustomProjectsRemoveRpc, handlers.customProjectsRemove);
   server.handle(wikiScanDirectoriesRpc, handlers.scanDirectories);
@@ -164,10 +258,23 @@ export default function contribute(server: PluginServerContext) {
   );
   server.handle(wikiExportConfigGetRpc, handlers.exportConfigGet);
   server.handle(wikiExportConfigSaveRpc, handlers.exportConfigSave);
+  server.handle(wikiGithubSyncStatusRpc, handlers.githubSyncStatus);
+  server.handle(wikiGithubSyncInstallRpc, handlers.githubSyncInstall);
+  server.handle(wikiGithubSyncPushRpc, handlers.githubSyncPush);
+  server.handle(wikiGithubSyncAutoPushRpc, handlers.githubSyncAutoPush);
+  server.handle(wikiGithubPagesStatusRpc, handlers.githubPagesStatus);
+  server.handle(wikiGithubPagesPublishRpc, handlers.githubPagesPublish);
+  server.handle(wikiGithubPagesAutoPublishRpc, handlers.githubPagesAutoPublish);
+  server.handle(
+    wikiGithubPagesInstallWorkflowRpc,
+    handlers.githubPagesInstallWorkflow,
+  );
+  server.handle(wikiStatsRpc, handlers.stats);
 
   return async () => {
     unsubscribeSettings();
     unhookAgentOpen();
+    await chatManager.shutdownAll();
     await jobManager.shutdownAll();
   };
 }

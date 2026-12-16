@@ -86,12 +86,30 @@ async function isExecutableFile(filePath: string): Promise<boolean> {
   }
 }
 
+const BINARY_CACHE_TTL_MS = 30_000;
+const resolvedBinaryCache = new Map<
+  string,
+  { value: ResolvedBinary; expiresAt: number }
+>();
+
+export function invalidateRwikiBinaryCache(): void {
+  resolvedBinaryCache.clear();
+}
+
 export async function resolveRwikiBinary(
   overridePath?: string,
+  options?: { bypassCache?: boolean },
 ): Promise<ResolvedBinary> {
+  const trimmedOverride = (overridePath ?? "").trim();
+  const cacheKey = trimmedOverride || "__auto__";
+  if (!options?.bypassCache) {
+    const cached = resolvedBinaryCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+  }
   const binName = isWindows() ? "rwiki.exe" : "rwiki";
   const home = os.homedir();
-  const trimmedOverride = (overridePath ?? "").trim();
 
   const candidatePaths: string[] = [];
   if (trimmedOverride) {
@@ -135,21 +153,31 @@ export async function resolveRwikiBinary(
         timeout: 5_000,
       });
       const versionLine = stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
-      return {
+      const found: ResolvedBinary = {
         available: true,
         path: candidate,
         version: versionLine || "rwiki",
       };
+      resolvedBinaryCache.set(cacheKey, {
+        value: found,
+        expiresAt: Date.now() + BINARY_CACHE_TTL_MS,
+      });
+      return found;
     } catch {
       // Try next candidate
     }
   }
 
-  return {
+  const missing: ResolvedBinary = {
     available: false,
     path: trimmedOverride || binName,
     version: "",
   };
+  resolvedBinaryCache.set(cacheKey, {
+    value: missing,
+    expiresAt: Date.now() + 5_000,
+  });
+  return missing;
 }
 
 export async function execRwiki(
@@ -581,6 +609,23 @@ async function syncSettingsToRwikiConfigInternal(
 
 export class WikiJobManager {
   private readonly jobs = new Map<string, ActiveJobRecord>();
+  private onJobSucceeded?: (info: {
+    rootPath: string;
+    effectiveRoot: string;
+    action: WikiAction;
+    language: string;
+  }) => void | Promise<void>;
+
+  setOnJobSucceeded(
+    cb: (info: {
+      rootPath: string;
+      effectiveRoot: string;
+      action: WikiAction;
+      language: string;
+    }) => void | Promise<void>,
+  ) {
+    this.onJobSucceeded = cb;
+  }
 
   getJob(rootPath: string): WikiJobSnapshot | null {
     return this.jobs.get(rootPath)?.snapshot ?? null;
@@ -668,6 +713,7 @@ export class WikiJobManager {
       only?: string;
       replanCatalog?: boolean;
       autoGenerate?: boolean;
+      customPrompt?: string;
     },
   ): Promise<WikiJobSnapshot> {
     const key = input.jobKey || input.rootPath;
@@ -703,6 +749,13 @@ export class WikiJobManager {
     const args: string[] = ["-C", workRoot];
     const extraEnv: Record<string, string> = {};
     const redactions: string[] = [];
+    let tempPromptFile: string | null = null;
+    const cleanupTempPrompt = () => {
+      if (!tempPromptFile) return;
+      const toRemove = tempPromptFile;
+      tempPromptFile = null;
+      void fs.rm(toRemove, { force: true }).catch(() => {});
+    };
 
     if (input.action === "init") {
       args.push("init", "--language", input.language || settings.defaultLanguage || "zh-CN");
@@ -826,6 +879,18 @@ export class WikiJobManager {
       }
       if (input.only?.trim()) {
         args.push("--only", input.only.trim());
+      }
+      const trimmedPrompt = input.customPrompt?.trim() || "";
+      if (trimmedPrompt) {
+        tempPromptFile = path.join(
+          os.tmpdir(),
+          `rwiki-prompt-${process.pid}-${crypto.randomUUID()}.txt`,
+        );
+        await fs.writeFile(tempPromptFile, trimmedPrompt, {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+        args.push("--prompt-file", tempPromptFile);
       }
       if (settings.concurrency > 0) {
         args.push("--concurrency", String(settings.concurrency));
@@ -984,11 +1049,18 @@ export class WikiJobManager {
     };
     this.jobs.set(key, record);
 
-    const child = spawnProcess(bin.path, args, {
-      cwd: workRoot,
-      env: buildAugmentedEnv(extraEnv),
-      stdio: "pipe",
-    });
+    const child = (() => {
+      try {
+        return spawnProcess(bin.path, args, {
+          cwd: workRoot,
+          env: buildAugmentedEnv(extraEnv),
+          stdio: "pipe",
+        });
+      } catch (err) {
+        cleanupTempPrompt();
+        throw err;
+      }
+    })();
     record.child = child;
 
     const appendOutput = (chunk: Buffer | string) => {
@@ -1007,6 +1079,7 @@ export class WikiJobManager {
     child.stderr.on("data", appendOutput);
 
     child.on("error", (err) => {
+      cleanupTempPrompt();
       const safeMsg = redactSecrets(err.message, record.redactions);
       appendOutput(`\n[process error] ${safeMsg}\n`);
       if (record.snapshot.status === "running") {
@@ -1022,6 +1095,7 @@ export class WikiJobManager {
     });
 
     child.on("close", (code) => {
+      cleanupTempPrompt();
       record.child = null;
       if (record.snapshot.status === "cancelled") {
         return;
@@ -1037,6 +1111,20 @@ export class WikiJobManager {
           ? `rwiki ${input.action} completed`
           : summarizeRwikiFailure(record.snapshot.outputTail, input.action, exitCode),
       };
+      if (ok && this.onJobSucceeded) {
+        void Promise.resolve(
+          this.onJobSucceeded({
+            rootPath: input.rootPath,
+            effectiveRoot: workRoot,
+            action: input.action,
+            language: input.language || "",
+          }),
+        ).catch((err) => {
+          console.error(
+            `[paseo-plugin-repowiki] post-job hook error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }
     });
 
     // For fast commands (init, verify), await completion up to 15s for instant UI feedback.
@@ -1184,7 +1272,7 @@ async function fetchWithTimeout(
   }
 }
 
-const FALLBACK_RWIKI_RELEASE_TAG = "v0.2.0";
+const FALLBACK_RWIKI_RELEASE_TAG = "v0.3.0";
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export function parseChecksumForAsset(
@@ -1437,9 +1525,11 @@ export async function installRwikiBinary(
   method: string;
   message: string;
 }> {
+  invalidateRwikiBinaryCache();
   if (method === "release") {
     try {
       const res = await installFromGithubRelease();
+      invalidateRwikiBinaryCache();
       return { ...res, method: "github-release" };
     } catch (err) {
       return {
@@ -1454,6 +1544,7 @@ export async function installRwikiBinary(
 
   try {
     const res = await installViaGo();
+    invalidateRwikiBinaryCache();
     return { ...res, method: "go-install" };
   } catch (err) {
     return {

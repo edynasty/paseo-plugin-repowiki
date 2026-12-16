@@ -6,9 +6,9 @@ import {
   useWorkspace,
 } from "@getpaseo/plugin/client";
 import {
+  ExternalLink,
   Icon,
   Loading,
-  Modal,
   ScrollView,
   TextInput,
   useToast,
@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Pressable, Text, View } from "react-native";
 import {
   type CompositeSpace,
+  getDefaultGenerationPrompt,
   type ProjectSpaceFolder,
   type ProjectSpacesConfig,
   type WikiAction,
@@ -26,7 +27,16 @@ import {
   type WikiProgressTask,
   wikiCancelJobRpc,
   wikiExportConfigGetRpc,
+  wikiGithubPagesAutoPublishRpc,
+  wikiGithubPagesInstallWorkflowRpc,
+  wikiGithubPagesPublishRpc,
+  wikiGithubPagesStatusRpc,
+  wikiGithubSyncAutoPushRpc,
+  wikiGithubSyncInstallRpc,
+  wikiGithubSyncPushRpc,
+  wikiGithubSyncStatusRpc,
   wikiHooksToggleRpc,
+  wikiIgnoredWorkspacesSetRpc,
   wikiInstallRwikiRpc,
   wikiJobStatusRpc,
   wikiOverviewRpc,
@@ -45,8 +55,11 @@ import { ExportConfigModal } from "./ExportConfigModal";
 import { formatDateTime } from "./format";
 import { useUiLocale } from "./i18n";
 import { InstallRwikiConfirmModal } from "./InstallRwikiConfirmModal";
+import { TriggerHistoryPanel } from "./TriggerHistoryPanel";
+import { WikiChatDrawer } from "./WikiChatDrawer";
 import { WikiLobby } from "./WikiLobby";
 import { WikiReader, WikiTabBar, type WikiTab } from "./WikiReader";
+import { WikiStatsPanel } from "./WikiStatsPanel";
 import { flattenWikiTreeEntries, WikiTree } from "./WikiTree";
 
 export interface WikiViewProps {
@@ -162,7 +175,28 @@ export function WikiView({
   const [searchInput, setSearchInput] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
   const [moreActionsOpen, setMoreActionsOpen] = useState(false);
-  const [logsModalOpen, setLogsModalOpen] = useState(false);
+  const [utilityView, setUtilityView] = useState<
+    "none" | "triggers" | "logs" | "stats"
+  >("none");
+  const logsOpen = utilityView === "logs";
+  const triggersOpen = utilityView === "triggers";
+  const statsOpen = utilityView === "stats";
+  const openLogsView = useCallback(() => {
+    setUtilityView("logs");
+    setMoreActionsOpen(false);
+    setMobileShowDetail(true);
+  }, []);
+  const openTriggersView = useCallback(() => {
+    setUtilityView("triggers");
+    setMoreActionsOpen(false);
+    setMobileShowDetail(true);
+  }, []);
+  const openStatsView = useCallback(() => {
+    setUtilityView("stats");
+    setMoreActionsOpen(false);
+    setMobileShowDetail(true);
+  }, []);
+  const [chatDrawerOpen, setChatDrawerOpen] = useState(false);
   const [scannerModalOpen, setScannerModalOpen] = useState(false);
   const [compositeModalOpen, setCompositeModalOpen] = useState(false);
   const [editingComposite, setEditingComposite] =
@@ -188,12 +222,40 @@ export function WikiView({
   );
   const [sidebarWidth, setSidebarWidth] = useState(296);
   const [isResizing, setIsResizing] = useState(false);
+  const [chatWidth, setChatWidth] = useState(380);
+  const [chatHeight, setChatHeight] = useState(400);
+  const [isResizingChat, setIsResizingChat] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const sidebarWidthRef = useRef(296);
+  const sidebarCollapsedRef = useRef(false);
   const dragStartWidthRef = useRef(296);
+  const chatWidthRef = useRef(380);
+  const chatHeightRef = useRef(400);
+  const dragStartChatWidthRef = useRef(380);
+  const dragStartChatHeightRef = useRef(400);
+  const workspaceLayoutRef = useRef({ width: 1200, height: 800 });
   const pendingGenerateAfterInit = useRef(false);
 
   sidebarWidthRef.current = sidebarWidth;
+  sidebarCollapsedRef.current = sidebarCollapsed;
+  chatWidthRef.current = chatWidth;
+  chatHeightRef.current = chatHeight;
+
+  const getMaxChatWidth = () => {
+    const reservedLeft = sidebarCollapsedRef.current
+      ? 260
+      : sidebarWidthRef.current + 260;
+    return Math.max(
+      360,
+      Math.min(820, Math.round(workspaceLayoutRef.current.width - reservedLeft)),
+    );
+  };
+
+  const getMaxChatHeight = () =>
+    Math.max(
+      280,
+      Math.min(720, Math.round(workspaceLayoutRef.current.height - 160)),
+    );
 
   const splitterPanResponder = useRef(
     PanResponder.create({
@@ -215,6 +277,81 @@ export function WikiView({
       onPanResponderTerminate: () => setIsResizing(false),
     }),
   ).current;
+
+  const chatWidthSplitterPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        dragStartChatWidthRef.current = chatWidthRef.current;
+        setIsResizingChat(true);
+      },
+      onPanResponderMove: (_evt, gestureState) => {
+        const reservedLeft = sidebarCollapsedRef.current
+          ? 260
+          : sidebarWidthRef.current + 260;
+        const maxWidth = Math.max(
+          360,
+          Math.min(
+            820,
+            Math.round(workspaceLayoutRef.current.width - reservedLeft),
+          ),
+        );
+        const next = Math.max(
+          280,
+          Math.min(
+            maxWidth,
+            Math.round(dragStartChatWidthRef.current - gestureState.dx),
+          ),
+        );
+        setChatWidth(next);
+      },
+      onPanResponderRelease: () => setIsResizingChat(false),
+      onPanResponderTerminate: () => setIsResizingChat(false),
+    }),
+  ).current;
+
+  const chatHeightSplitterPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        dragStartChatHeightRef.current = chatHeightRef.current;
+        setIsResizingChat(true);
+      },
+      onPanResponderMove: (_evt, gestureState) => {
+        const maxHeight = Math.max(
+          280,
+          Math.min(720, Math.round(workspaceLayoutRef.current.height - 160)),
+        );
+        const next = Math.max(
+          200,
+          Math.min(
+            maxHeight,
+            Math.round(dragStartChatHeightRef.current - gestureState.dy),
+          ),
+        );
+        setChatHeight(next);
+      },
+      onPanResponderRelease: () => setIsResizingChat(false),
+      onPanResponderTerminate: () => setIsResizingChat(false),
+    }),
+  ).current;
+
+  const isChatExpanded = compact ? chatHeight >= 520 : chatWidth >= 560;
+  const handleToggleChatExpand = () => {
+    if (compact) {
+      setChatHeight((prev) =>
+        prev >= 520 ? 360 : Math.min(580, getMaxChatHeight()),
+      );
+      return;
+    }
+    setChatWidth((prev) =>
+      prev >= 560 ? 380 : Math.min(640, getMaxChatWidth()),
+    );
+  };
 
   // Sync external deep-link params (project row Wiki icon => Layer 2; footer "Repo Wiki" => Layer 1 Lobby)
   useEffect(() => {
@@ -254,6 +391,14 @@ export function WikiView({
       : "zh-CN";
 
   const fetchOverview = useRpc(wikiOverviewRpc);
+  const fetchGithubSyncStatus = useRpc(wikiGithubSyncStatusRpc);
+  const installGithubSync = useRpc(wikiGithubSyncInstallRpc);
+  const pushGithubSync = useRpc(wikiGithubSyncPushRpc);
+  const setGithubAutoPush = useRpc(wikiGithubSyncAutoPushRpc);
+  const fetchGithubPagesStatus = useRpc(wikiGithubPagesStatusRpc);
+  const publishGithubPages = useRpc(wikiGithubPagesPublishRpc);
+  const setGithubPagesAutoPublish = useRpc(wikiGithubPagesAutoPublishRpc);
+  const installGithubPagesWorkflow = useRpc(wikiGithubPagesInstallWorkflowRpc);
   const fetchRead = useRpc(wikiReadRpc);
   const fetchSearch = useRpc(wikiSearchRpc);
   const runVerify = useRpc(wikiVerifyRpc);
@@ -265,6 +410,7 @@ export function WikiView({
   const fetchRegistry = useRpc(wikiRegistryGetRpc);
   const setActiveSpaceRpc = useRpc(wikiProjectSpacesSetActiveRpc);
   const removeFolderRpc = useRpc(wikiProjectSpacesRemoveFolderRpc);
+  const setWorkspaceIgnored = useRpc(wikiIgnoredWorkspacesSetRpc);
   const fetchExportConfig = useRpc(wikiExportConfigGetRpc);
 
   const registryQuery = useQuery({
@@ -335,6 +481,7 @@ export function WikiView({
       setSubmittedQuery("");
       setSearchInput("");
       setMoreActionsOpen(false);
+      setUtilityView("none");
       setMobileShowDetail(false);
       pendingGenerateAfterInit.current = false;
       if (projectRoot) {
@@ -415,6 +562,182 @@ export function WikiView({
 
   const overview = overviewQuery.data;
 
+  const githubSyncQuery = useQuery({
+    queryKey: ["repowiki", "github-sync-status", selectedRoot],
+    queryFn: () => fetchGithubSyncStatus({ rootPath: selectedRoot }),
+    enabled: Boolean(selectedRoot) && moreActionsOpen,
+    staleTime: 15_000,
+  });
+
+  const githubSyncInstallMutation = useMutation({
+    mutationFn: () => installGithubSync({ rootPath: selectedRoot }),
+    onSuccess: (res) => {
+      if (!res.ok) {
+        toast.error(res.message);
+        return;
+      }
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "github-sync-status", selectedRoot],
+      });
+      toast.show(
+        tr(
+          `${res.message}。提交推送后，GitHub Wiki 将自动同步（请先在仓库 Settings 开启 Wiki 并创建至少 1 页）`,
+          `${res.message}. Commit & push to enable automatic GitHub Wiki sync (make sure Wiki is enabled with at least 1 page).`,
+        ),
+        { variant: "success" },
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const githubSyncPushMutation = useMutation({
+    mutationFn: () => pushGithubSync({ rootPath: selectedRoot }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "github-sync-status", selectedRoot],
+      });
+      if (!res.ok) {
+        toast.error(res.message);
+        return;
+      }
+      toast.show(res.message, { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const githubSyncAutoPushMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      setGithubAutoPush({ rootPath: selectedRoot, enabled }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "github-sync-status", selectedRoot],
+      });
+      toast.show(
+        res.enabled
+          ? tr(
+              "已开启：Wiki 生成或更新完成后将自动推送到 GitHub Wiki",
+              "Enabled: Wiki will auto-push to GitHub Wiki after generate/update",
+            )
+          : tr(
+              "已关闭自动推送到 GitHub Wiki",
+              "Disabled auto-push to GitHub Wiki",
+            ),
+        { variant: "info" },
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const githubPagesQuery = useQuery({
+    queryKey: ["repowiki", "github-pages-status", selectedRoot],
+    queryFn: () => fetchGithubPagesStatus({ rootPath: selectedRoot }),
+    enabled: Boolean(selectedRoot),
+    staleTime: 30_000,
+  });
+
+  const githubPagesPublishMutation = useMutation({
+    mutationFn: () => publishGithubPages({ rootPath: selectedRoot }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "github-pages-status", selectedRoot],
+      });
+      if (!res.ok) {
+        toast.error(res.message);
+        return;
+      }
+      toast.show(res.message, { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const githubPagesAutoPublishMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      setGithubPagesAutoPublish({ rootPath: selectedRoot, enabled }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "github-pages-status", selectedRoot],
+      });
+      toast.show(
+        res.enabled
+          ? tr(
+              "已开启：Wiki 生成或更新完成后将自动发布到 GitHub Pages",
+              "Enabled: Wiki will auto-publish to GitHub Pages after generate/update",
+            )
+          : tr(
+              "已关闭自动发布到 GitHub Pages",
+              "Disabled auto-publish to GitHub Pages",
+            ),
+        { variant: "info" },
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const githubPagesWorkflowMutation = useMutation({
+    mutationFn: () => installGithubPagesWorkflow({ rootPath: selectedRoot }),
+    onSuccess: (res) => {
+      if (!res.ok) {
+        toast.error(res.message);
+        return;
+      }
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "github-pages-status", selectedRoot],
+      });
+      toast.show(
+        tr(
+          `${res.message}。提交推送后，GitHub Actions 将自动部署 Pages 静态站`,
+          `${res.message}. Commit & push to auto-deploy GitHub Pages via Actions.`,
+        ),
+        { variant: "success" },
+      );
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const toggleIgnoredWorkspaceMutation = useMutation({
+    mutationFn: (vars: { rootPath: string; ignored: boolean }) =>
+      setWorkspaceIgnored({ rootPath: vars.rootPath, ignored: vars.ignored }),
+    onSuccess: async (res, vars) => {
+      if (!res.ok) {
+        toast.error(tr("更新 Workspace 忽略状态失败", "Failed to update workspace ignore state"));
+        return;
+      }
+      toast.show(
+        vars.ignored
+          ? tr(
+              "已忽略此 Workspace（已从默认列表隐藏，可在大厅「已忽略」中随时恢复）",
+              "Workspace ignored (hidden from default list; restore anytime from Lobby → Ignored)",
+            )
+          : tr("已恢复此 Workspace", "Workspace restored"),
+        { variant: "success" },
+      );
+      await queryClient.invalidateQueries({
+        queryKey: ["repowiki", "registry"],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["repowiki", "lobby-summaries"],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["repowiki", "summaries"],
+      });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
   const activeLanguage: WikiLanguage =
     selectedLanguage ||
     (overview?.language === "en" || overview?.language === "zh-CN"
@@ -428,16 +751,17 @@ export function WikiView({
     setOpenTabs([]);
     setSubmittedQuery("");
     setSearchInput("");
+    setUtilityView("none");
     pendingGenerateAfterInit.current = false;
   };
 
   const jobQuery = useQuery({
-    queryKey: ["repowiki", "job", selectedRoot, activeLanguage, logsModalOpen],
+    queryKey: ["repowiki", "job", selectedRoot, activeLanguage, logsOpen],
     queryFn: () =>
       fetchJobStatus({
         rootPath: selectedRoot,
         language: activeLanguage,
-        includeRunLogs: logsModalOpen,
+        includeRunLogs: logsOpen,
       }),
     enabled: Boolean(selectedRoot),
     refetchInterval: (query) => {
@@ -487,6 +811,7 @@ export function WikiView({
       only?: string;
       replanCatalog?: boolean;
       autoGenerate?: boolean;
+      customPrompt?: string;
     }) =>
       runAction({
         rootPath: selectedRoot,
@@ -496,6 +821,7 @@ export function WikiView({
         only: payload.only,
         replanCatalog: payload.replanCatalog,
         autoGenerate: payload.autoGenerate,
+        customPrompt: payload.customPrompt,
       }),
     onSuccess: (snapshot, vars) => {
       const targetLang = vars.language ?? activeLanguage;
@@ -789,6 +1115,7 @@ export function WikiView({
         }
         return [...prev, { id: entryId, title }];
       });
+      setUtilityView("none");
       setSelectedEntryId(entryId);
       setMobileShowDetail(true);
     },
@@ -838,7 +1165,7 @@ export function WikiView({
         language: activeLanguage,
       }),
     enabled: Boolean(selectedRoot && selectedEntryId && overview?.initialized),
-    staleTime: 10_000,
+    staleTime: 30_000,
   });
 
   // Sync tab titles once catalog or full document metadata loads
@@ -1048,6 +1375,42 @@ export function WikiView({
     }
   };
 
+  const defaultInitPrompt = useMemo(
+    () => getDefaultGenerationPrompt(activeLanguage),
+    [activeLanguage],
+  );
+  const [promptDraft, setPromptDraft] = useState<string>(() =>
+    getDefaultGenerationPrompt(activeLanguage),
+  );
+  const [promptDirty, setPromptDirty] = useState(false);
+  const [promptEditorOpen, setPromptEditorOpen] = useState<boolean | null>(
+    null,
+  );
+  const promptContextKeyRef = useRef<string>("");
+
+  // Sync default/saved prompt when switching repo space, language, or receiving overview
+  useEffect(() => {
+    const contextKey = `${selectedRoot}::${activeLanguage}`;
+    const saved = overview?.customPrompt?.trim() || "";
+    const targetValue = saved || defaultInitPrompt;
+    if (promptContextKeyRef.current !== contextKey) {
+      promptContextKeyRef.current = contextKey;
+      setPromptDraft(targetValue);
+      setPromptDirty(false);
+      setPromptEditorOpen(null);
+      return;
+    }
+    if (!promptDirty) {
+      setPromptDraft(targetValue);
+    }
+  }, [
+    selectedRoot,
+    activeLanguage,
+    overview?.customPrompt,
+    defaultInitPrompt,
+    promptDirty,
+  ]);
+
   // Layer 1: Repo Wiki Lobby (when no project is selected)
   if (!projectRoot && !lockedProject) {
     return (
@@ -1120,6 +1483,29 @@ export function WikiView({
     settingsState.status === "ready"
       ? settingsState.values.agentCitationEnabled
       : true;
+  const ignoredNormSet = new Set(
+    (registryQuery.data?.ignoredWorkspaces ?? []).map(normalizePath),
+  );
+  const isSelectedRootIgnored = Boolean(
+    selectedRoot && ignoredNormSet.has(normalizePath(selectedRoot)),
+  );
+  const isProjectRootIgnored = Boolean(
+    projectRoot && ignoredNormSet.has(normalizePath(projectRoot)),
+  );
+  const isCurrentWorkspaceIgnored =
+    isSelectedRootIgnored || isProjectRootIgnored;
+  const handleToggleIgnoreCurrentWorkspace = () => {
+    const targetRoot = isCurrentWorkspaceIgnored
+      ? isSelectedRootIgnored
+        ? selectedRoot
+        : projectRoot
+      : selectedRoot || projectRoot;
+    if (!targetRoot) return;
+    toggleIgnoredWorkspaceMutation.mutate({
+      rootPath: targetRoot,
+      ignored: !isCurrentWorkspaceIgnored,
+    });
+  };
 
   const stageTitle = (() => {
     if (isPaused) return tr("已暂停", "Paused");
@@ -1235,6 +1621,12 @@ export function WikiView({
   const availableLanguages = overview?.availableLanguages ?? [];
   const isSecondaryLanguage = Boolean(overview?.isSecondaryLanguage);
 
+  const isPromptCustomized =
+    promptDraft.trim().length > 0 &&
+    promptDraft.trim() !== defaultInitPrompt.trim();
+  const effectiveCustomPrompt = isPromptCustomized ? promptDraft.trim() : "";
+  const showPromptEditor = promptEditorOpen ?? (!initialized || !hasEntries);
+
   const handlePrimaryGenerateOrUpdate = () => {
     if (rwikiMissing) {
       setInstallConfirmOpen(true);
@@ -1246,14 +1638,20 @@ export function WikiView({
         action: "init",
         language: activeLanguage,
         autoGenerate: true,
+        customPrompt: effectiveCustomPrompt,
       });
     } else if (isPaused || counts.total === 0) {
-      actionMutation.mutate({ action: "generate", language: activeLanguage });
+      actionMutation.mutate({
+        action: "generate",
+        language: activeLanguage,
+        customPrompt: effectiveCustomPrompt,
+      });
     } else {
       actionMutation.mutate({
         action: "update",
         language: activeLanguage,
         createMissing: true,
+        customPrompt: effectiveCustomPrompt,
       });
     }
   };
@@ -1535,6 +1933,54 @@ export function WikiView({
             </Pressable>
           )}
 
+          {hasEntries && !rwikiMissing && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={tr(
+                "手动推送 Wiki 到 GitHub Pages",
+                "Push Wiki to GitHub Pages",
+              )}
+              disabled={githubPagesPublishMutation.isPending}
+              onPress={() => githubPagesPublishMutation.mutate()}
+              style={{
+                height: 30,
+                paddingHorizontal: compact ? 8 : 9,
+                borderRadius: 7,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 5,
+                backgroundColor: `${theme.colors.accent}1a`,
+                borderWidth: 1,
+                borderColor: theme.colors.accent,
+                opacity: githubPagesPublishMutation.isPending ? 0.55 : 1,
+              }}
+            >
+              <Icon
+                name={
+                  githubPagesPublishMutation.isPending
+                    ? "Loader"
+                    : "UploadCloud"
+                }
+                size={12}
+                color={theme.colors.accent}
+              />
+              {!compact && (
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    color: theme.colors.accent,
+                  }}
+                >
+                  {githubPagesPublishMutation.isPending
+                    ? tr("推送中", "Pushing")
+                    : tr("手动推送", "Push")}
+                </Text>
+              )}
+            </Pressable>
+          )}
+
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={tr("刷新 Wiki", "Refresh Wiki")}
@@ -1575,23 +2021,214 @@ export function WikiView({
 
           <Pressable
             accessibilityRole="button"
+            accessibilityLabel={tr("自动更新触发历史", "Auto-Update Trigger History")}
+            onPress={() =>
+              setUtilityView((v) => {
+                const next = v === "triggers" ? "none" : "triggers";
+                if (next !== "none") setMobileShowDetail(true);
+                return next;
+              })
+            }
+            style={{
+              height: 30,
+              paddingHorizontal: 8,
+              borderRadius: 7,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 5,
+              backgroundColor: triggersOpen
+                ? `${theme.colors.accent}1a`
+                : theme.colors.surface1,
+              borderWidth: 1,
+              borderColor: triggersOpen
+                ? theme.colors.accent
+                : overview?.lastAutoOk === false
+                  ? theme.colors.statusDanger
+                  : theme.colors.border,
+            }}
+          >
+            <Icon
+              name="History"
+              size={13}
+              color={
+                triggersOpen
+                  ? theme.colors.accent
+                  : overview?.lastAutoOk === false
+                    ? theme.colors.statusDanger
+                    : overview?.hooksAutoRunning
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted
+              }
+            />
+            {!compact && (
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: triggersOpen ? "600" : "500",
+                  color: triggersOpen
+                    ? theme.colors.accent
+                    : overview?.lastAutoOk === false
+                      ? theme.colors.statusDanger
+                      : theme.colors.foregroundMuted,
+                }}
+              >
+                {overview?.hooksAutoRunning
+                  ? tr("自动更新中", "Auto Running")
+                  : overview?.lastAutoOk === false
+                    ? tr("触发失败", "Auto Failed")
+                    : tr("触发历史", "Triggers")}
+              </Text>
+            )}
+            {(overview?.hooksAutoRunning ||
+              overview?.lastAutoOk === false ||
+              (overview?.hooksPendingEvents ?? 0) > 0) && (
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: overview?.hooksAutoRunning
+                    ? theme.colors.accent
+                    : overview?.lastAutoOk === false
+                      ? theme.colors.statusDanger
+                      : theme.colors.statusWarning,
+                }}
+              />
+            )}
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              chatDrawerOpen
+                ? tr("收起 Wiki 编辑助手", "Close Wiki Assistant")
+                : tr("打开 Wiki 编辑助手", "Open Wiki Assistant")
+            }
+            onPress={() => setChatDrawerOpen((v) => !v)}
+            style={{
+              height: 30,
+              paddingHorizontal: 9,
+              borderRadius: 7,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 5,
+              backgroundColor: chatDrawerOpen
+                ? `${theme.colors.accent}1a`
+                : theme.colors.surface1,
+              borderWidth: 1,
+              borderColor: chatDrawerOpen
+                ? theme.colors.accent
+                : theme.colors.border,
+            }}
+          >
+            <Icon
+              name="Sparkles"
+              size={13}
+              color={
+                chatDrawerOpen
+                  ? theme.colors.accent
+                  : theme.colors.foregroundMuted
+              }
+            />
+            {!compact && (
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: chatDrawerOpen ? "600" : "500",
+                  color: chatDrawerOpen
+                    ? theme.colors.accent
+                    : theme.colors.foreground,
+                }}
+              >
+                {tr("Wiki 助手", "Wiki Chat")}
+              </Text>
+            )}
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              statsOpen
+                ? tr("关闭统计看板", "Close Analytics")
+                : tr("打开统计看板", "Open Analytics")
+            }
+            onPress={() =>
+              setUtilityView((v) => {
+                const next = v === "stats" ? "none" : "stats";
+                if (next !== "none") setMobileShowDetail(true);
+                return next;
+              })
+            }
+            style={{
+              height: 30,
+              paddingHorizontal: compact ? 8 : 9,
+              borderRadius: 7,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 5,
+              backgroundColor: statsOpen
+                ? `${theme.colors.accent}1a`
+                : theme.colors.surface1,
+              borderWidth: 1,
+              borderColor: statsOpen
+                ? theme.colors.accent
+                : theme.colors.border,
+            }}
+          >
+            <Icon
+              name="BarChart3"
+              size={13}
+              color={
+                statsOpen ? theme.colors.accent : theme.colors.foregroundMuted
+              }
+            />
+            {!compact && (
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: statsOpen ? "600" : "500",
+                  color: statsOpen
+                    ? theme.colors.accent
+                    : theme.colors.foreground,
+                }}
+              >
+                {tr("统计", "Stats")}
+              </Text>
+            )}
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
             accessibilityLabel={tr("查看运行日志", "View Run Logs")}
-            onPress={() => setLogsModalOpen(true)}
+            onPress={() =>
+              setUtilityView((v) => {
+                const next = v === "logs" ? "none" : "logs";
+                if (next !== "none") setMobileShowDetail(true);
+                return next;
+              })
+            }
             style={{
               width: 30,
               height: 30,
               borderRadius: 7,
               alignItems: "center",
               justifyContent: "center",
-              backgroundColor: theme.colors.surface1,
+              backgroundColor: logsOpen
+                ? `${theme.colors.accent}1a`
+                : theme.colors.surface1,
               borderWidth: 1,
-              borderColor: theme.colors.border,
+              borderColor: logsOpen ? theme.colors.accent : theme.colors.border,
             }}
           >
             <Icon
               name="Terminal"
               size={13}
-              color={theme.colors.foregroundMuted}
+              color={
+                logsOpen ? theme.colors.accent : theme.colors.foregroundMuted
+              }
             />
           </Pressable>
 
@@ -2232,7 +2869,7 @@ export function WikiView({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={tr("查看实时日志", "View live logs")}
-                onPress={() => setLogsModalOpen(true)}
+                onPress={openLogsView}
                 style={{
                   paddingHorizontal: 8,
                   paddingVertical: 4,
@@ -2434,7 +3071,7 @@ export function WikiView({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={tr("查看错误日志", "View error logs")}
-              onPress={() => setLogsModalOpen(true)}
+              onPress={openLogsView}
               style={{
                 paddingHorizontal: 9,
                 paddingVertical: 5,
@@ -2457,6 +3094,12 @@ export function WikiView({
         <Loading />
       ) : (
         <View
+          onLayout={(evt) => {
+            const { width, height } = evt.nativeEvent.layout;
+            if (width > 0 && height > 0) {
+              workspaceLayoutRef.current = { width, height };
+            }
+          }}
           style={{
             flex: 1,
             flexDirection: compact ? "column" : "row",
@@ -2601,6 +3244,7 @@ export function WikiView({
                   accessibilityRole="button"
                   accessibilityLabel={tr("Repo Wiki 概览", "Repo Wiki Overview")}
                   onPress={() => {
+                    setUtilityView("none");
                     setSelectedEntryId("");
                     setMobileShowDetail(true);
                   }}
@@ -2612,7 +3256,7 @@ export function WikiView({
                     paddingVertical: 8,
                     borderRadius: 8,
                     backgroundColor:
-                      selectedEntryId === ""
+                      selectedEntryId === "" && utilityView === "none"
                         ? theme.colors.surface2
                         : "transparent",
                     gap: 8,
@@ -2913,7 +3557,7 @@ export function WikiView({
               {openTabs.length > 0 && (
                 <WikiTabBar
                   tabs={openTabs}
-                  activeEntryId={selectedEntryId}
+                  activeEntryId={utilityView === "none" ? selectedEntryId : ""}
                   theme={theme}
                   onSelectTab={(id) => handleOpenEntry(id)}
                   onCloseTab={handleCloseTab}
@@ -2921,7 +3565,307 @@ export function WikiView({
                 />
               )}
 
-              {selectedEntryId === "" ? (
+              {utilityView === "stats" ? (
+                <WikiStatsPanel
+                  theme={theme}
+                  rootPath={selectedRoot}
+                  language={activeLanguage}
+                  projectName={activeSpaceName}
+                  onBack={() => setUtilityView("none")}
+                  onOpenEntry={(entryId) => {
+                    setUtilityView("none");
+                    handleOpenEntry(entryId);
+                  }}
+                />
+              ) : utilityView === "triggers" ? (
+                <TriggerHistoryPanel
+                  theme={theme}
+                  rootPath={selectedRoot}
+                  projectName={activeSpaceName}
+                  onBack={() => setUtilityView("none")}
+                />
+              ) : utilityView === "logs" ? (
+                <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      paddingHorizontal: 18,
+                      paddingVertical: 11,
+                      borderBottomWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                      gap: 10,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 10,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={tr("返回 Wiki", "Back to Wiki")}
+                        onPress={() => setUtilityView("none")}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          paddingHorizontal: 8,
+                          paddingVertical: 5,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface0,
+                        }}
+                      >
+                        <Icon
+                          name="ArrowLeft"
+                          size={13}
+                          color={theme.colors.foreground}
+                        />
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: "500",
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {tr("返回", "Back")}
+                        </Text>
+                      </Pressable>
+                      <Icon
+                        name="Terminal"
+                        size={15}
+                        color={theme.colors.accent}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 14,
+                          fontWeight: "600",
+                          color: theme.colors.foreground,
+                        }}
+                      >
+                        {tr("Repo Wiki 运行日志", "Repo Wiki Run Logs")}
+                      </Text>
+                    </View>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={tr("刷新运行日志", "Refresh Run Logs")}
+                      onPress={() => {
+                        void jobQuery.refetch();
+                        void overviewQuery.refetch();
+                      }}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 5,
+                        paddingHorizontal: 9,
+                        paddingVertical: 5,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface0,
+                      }}
+                    >
+                      <Icon
+                        name="RefreshCw"
+                        size={12}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          color: theme.colors.foreground,
+                        }}
+                      >
+                        {tr("刷新", "Refresh")}
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  <ScrollView
+                    style={{ flex: 1 }}
+                    contentContainerStyle={{
+                      padding: 18,
+                      gap: 14,
+                      maxWidth: 960,
+                    }}
+                  >
+                    {activeJob && (
+                      <View
+                        style={{
+                          padding: 12,
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                          gap: 6,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            fontWeight: "600",
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {tr(
+                            `最近任务：rwiki ${activeJob.action}（${activeJob.status}）`,
+                            `Latest Job: rwiki ${activeJob.action} (${activeJob.status})`,
+                          )}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {activeJob.summary}
+                        </Text>
+                        {activeJob.outputTail ? (
+                          <Text
+                            selectable
+                            style={{
+                              fontSize: 11.5,
+                              color: theme.colors.foreground,
+                              fontFamily: "monospace",
+                            }}
+                          >
+                            {activeJob.outputTail}
+                          </Text>
+                        ) : null}
+                      </View>
+                    )}
+
+                    <View style={{ gap: 6 }}>
+                      <Text
+                        style={{
+                          fontSize: 13,
+                          fontWeight: "600",
+                          color: theme.colors.foreground,
+                        }}
+                      >
+                        {tr(
+                          "历史运行记录（.rwiki/runs）",
+                          "Run History (.rwiki/runs)",
+                        )}
+                      </Text>
+                      {(overview?.runs.length ?? 0) === 0 ? (
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {tr("暂无历史运行记录", "No historical runs yet")}
+                        </Text>
+                      ) : (
+                        overview!.runs.map((run) => (
+                          <View
+                            key={run.id}
+                            style={{
+                              padding: 10,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface1,
+                              flexDirection: "row",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 8,
+                            }}
+                          >
+                            <View style={{ flex: 1, gap: 2 }}>
+                              <Text
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: "600",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {run.command || "run"} · {run.id}
+                              </Text>
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  color: theme.colors.foregroundMuted,
+                                }}
+                              >
+                                {run.executor || "-"}
+                                {run.model ? ` / ${run.model}` : ""} ·{" "}
+                                {formatDateTime(run.startedAt, locale) ||
+                                  run.startedAt ||
+                                  ""}
+                              </Text>
+                            </View>
+                            <Text
+                              style={{
+                                fontSize: 11.5,
+                                fontWeight: "600",
+                                color:
+                                  run.status === "succeeded" ||
+                                  run.status === "ok"
+                                    ? theme.colors.statusSuccess
+                                    : run.status === "failed"
+                                      ? theme.colors.statusDanger
+                                      : theme.colors.foregroundMuted,
+                              }}
+                            >
+                              {run.status || "unknown"}
+                            </Text>
+                          </View>
+                        ))
+                      )}
+                    </View>
+
+                    {(jobQuery.data?.latestRunLogs.length ?? 0) > 0 && (
+                      <View style={{ gap: 6 }}>
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            fontWeight: "600",
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {tr("最新运行事件日志", "Latest Run Event Logs")}
+                        </Text>
+                        <View
+                          style={{
+                            padding: 10,
+                            borderRadius: 8,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                            gap: 4,
+                          }}
+                        >
+                          {jobQuery.data!.latestRunLogs.map((line, i) => (
+                            <Text
+                              key={i}
+                              selectable
+                              style={{
+                                fontSize: 11,
+                                color: theme.colors.foregroundMuted,
+                                fontFamily: "monospace",
+                              }}
+                            >
+                              {line}
+                            </Text>
+                          ))}
+                        </View>
+                      </View>
+                    )}
+                  </ScrollView>
+                </View>
+              ) : selectedEntryId === "" ? (
                 /* Qoder Screen 2, 3, 4, 5: Centered Repo Wiki 概览 (Live Progressive Generation Card OR Ready Overview) */
                 <View style={{ flex: 1 }}>
                   {(isGenerating || isPaused || !hasEntries) && (
@@ -2970,7 +3914,7 @@ export function WikiView({
                     <View
                       style={{
                         width: "100%",
-                        maxWidth: 460,
+                        maxWidth: 560,
                         alignItems: "center",
                         gap: 16,
                       }}
@@ -3305,6 +4249,7 @@ export function WikiView({
                                     actionMutation.mutate({
                                       action: "generate",
                                       language: activeLanguage,
+                                      customPrompt: effectiveCustomPrompt,
                                     })
                                   }
                                   style={{
@@ -3339,6 +4284,7 @@ export function WikiView({
                                       action: "generate",
                                       language: activeLanguage,
                                       replanCatalog: true,
+                                      customPrompt: effectiveCustomPrompt,
                                     })
                                   }
                                   style={{
@@ -3373,7 +4319,7 @@ export function WikiView({
                                 <Pressable
                                   accessibilityRole="button"
                                   accessibilityLabel={tr("查看运行日志", "View Run Logs")}
-                                  onPress={() => setLogsModalOpen(true)}
+                                  onPress={openLogsView}
                                   style={{
                                     flex: 1,
                                     paddingVertical: 10,
@@ -3403,7 +4349,7 @@ export function WikiView({
                             <Pressable
                               accessibilityRole="button"
                               accessibilityLabel={tr("查看实时运行日志", "View live run logs")}
-                              onPress={() => setLogsModalOpen(true)}
+                              onPress={openLogsView}
                               style={{ paddingVertical: 4 }}
                             >
                               <Text
@@ -3637,6 +4583,243 @@ export function WikiView({
                       </View>
                     </View>
 
+                    {/* Editable Initialization / Generation Prompt Box */}
+                    {!rwikiMissing && (
+                      <View
+                        style={{
+                          width: "100%",
+                          borderRadius: 12,
+                          borderWidth: 1,
+                          borderColor: isPromptCustomized
+                            ? theme.colors.accent
+                            : theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingHorizontal: 14,
+                            paddingVertical: 10,
+                            gap: 8,
+                          }}
+                        >
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={tr(
+                              "展开或收起初始化生成提示词",
+                              "Toggle initialization prompt editor",
+                            )}
+                            onPress={() =>
+                              setPromptEditorOpen(!showPromptEditor)
+                            }
+                            style={{
+                              flex: 1,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 7,
+                            }}
+                          >
+                            <Icon
+                              name="FileText"
+                              size={13}
+                              color={
+                                isPromptCustomized
+                                  ? theme.colors.accent
+                                  : theme.colors.foregroundMuted
+                              }
+                            />
+                            <Text
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: "600",
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              {tr("初始化生成提示词", "Generation Prompt")}
+                            </Text>
+                            <View
+                              style={{
+                                paddingHorizontal: 6,
+                                paddingVertical: 1.5,
+                                borderRadius: 4,
+                                backgroundColor: isPromptCustomized
+                                  ? `${theme.colors.accent}1f`
+                                  : theme.colors.surface2,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: "500",
+                                  color: isPromptCustomized
+                                    ? theme.colors.accent
+                                    : theme.colors.foregroundMuted,
+                                }}
+                              >
+                                {isPromptCustomized
+                                  ? tr("已自定义", "Customized")
+                                  : tr("默认提示词", "Default")}
+                              </Text>
+                            </View>
+                          </Pressable>
+
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 6,
+                            }}
+                          >
+                            {isPromptCustomized && (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={tr(
+                                  "恢复默认提示词",
+                                  "Reset to default prompt",
+                                )}
+                                onPress={() => {
+                                  setPromptDraft(defaultInitPrompt);
+                                  setPromptDirty(true);
+                                }}
+                                style={{
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 3,
+                                  borderRadius: 5,
+                                  borderWidth: 1,
+                                  borderColor: theme.colors.border,
+                                  backgroundColor: theme.colors.surface0,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11,
+                                    color: theme.colors.foregroundMuted,
+                                  }}
+                                >
+                                  {tr("恢复默认", "Reset")}
+                                </Text>
+                              </Pressable>
+                            )}
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={
+                                showPromptEditor
+                                  ? tr("收起提示词", "Collapse prompt")
+                                  : tr("展开提示词", "Expand prompt")
+                              }
+                              onPress={() =>
+                                setPromptEditorOpen(!showPromptEditor)
+                              }
+                              style={{
+                                width: 22,
+                                height: 22,
+                                alignItems: "center",
+                                justifyContent: "center",
+                              }}
+                            >
+                              <Icon
+                                name={
+                                  showPromptEditor
+                                    ? "ChevronUp"
+                                    : "ChevronDown"
+                                }
+                                size={13}
+                                color={theme.colors.foregroundMuted}
+                              />
+                            </Pressable>
+                          </View>
+                        </View>
+
+                        {showPromptEditor && (
+                          <View
+                            style={{
+                              paddingHorizontal: 14,
+                              paddingBottom: 12,
+                              gap: 8,
+                              borderTopWidth: 1,
+                              borderTopColor: theme.colors.border,
+                              paddingTop: 10,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11.5,
+                                color: theme.colors.foregroundMuted,
+                                lineHeight: 16,
+                              }}
+                            >
+                              {tr(
+                                "以下提示词会用于目录规划与文档生成，你可以直接修改（如指定关注的业务模块、写作风格或架构重点）。",
+                                "Applied to catalog planning and entry writing. Edit directly to guide focus areas, chapter structure, or writing style.",
+                              )}
+                            </Text>
+                            <TextInput
+                              multiline
+                              numberOfLines={6}
+                              value={promptDraft}
+                              onChangeText={(val: string) => {
+                                setPromptDraft(val);
+                                setPromptDirty(true);
+                              }}
+                              placeholder={defaultInitPrompt}
+                              placeholderTextColor={theme.colors.foregroundMuted}
+                              style={{
+                                minHeight: 120,
+                                maxHeight: 240,
+                                paddingHorizontal: 10,
+                                paddingVertical: 8,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                                color: theme.colors.foreground,
+                                fontSize: 12,
+                                lineHeight: 18,
+                                textAlignVertical: "top",
+                              }}
+                            />
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 10.5,
+                                  color: theme.colors.foregroundMuted,
+                                }}
+                              >
+                                {isPromptCustomized
+                                  ? tr(
+                                      "将在点击生成/重新生成时生效并自动记住",
+                                      "Applied and saved for this space when generating",
+                                    )
+                                  : tr(
+                                      "当前使用 RepoWiki 内置默认生成提示词",
+                                      "Using RepoWiki built-in default prompt",
+                                    )}
+                              </Text>
+                              <Text
+                                style={{
+                                  fontSize: 10.5,
+                                  color: theme.colors.foregroundMuted,
+                                  fontFamily: "monospace",
+                                }}
+                              >
+                                {promptDraft.trim().length} / 16384
+                              </Text>
+                            </View>
+                          </View>
+                        )}
+                      </View>
+                    )}
+
                     {/* Primary Generate / Update / Install CTA + Quick Regenerate */}
                     <View
                       style={{
@@ -3714,6 +4897,7 @@ export function WikiView({
                               action: "generate",
                               language: activeLanguage,
                               replanCatalog: true,
+                              customPrompt: effectiveCustomPrompt,
                             })
                           }
                           style={{
@@ -3752,6 +4936,295 @@ export function WikiView({
                         </Pressable>
                       )}
                     </View>
+
+                    {/* Ignored workspace notice banner */}
+                    {isCurrentWorkspaceIgnored && (
+                      <View
+                        style={{
+                          width: "100%",
+                          paddingHorizontal: 12,
+                          paddingVertical: 10,
+                          borderRadius: 9,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface2,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <View
+                          style={{
+                            flex: 1,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 8,
+                          }}
+                        >
+                          <Icon
+                            name="EyeOff"
+                            size={14}
+                            color={theme.colors.foregroundMuted}
+                          />
+                          <Text
+                            style={{
+                              flex: 1,
+                              fontSize: 12,
+                              color: theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {tr(
+                              "当前 Workspace 已被忽略（不会在大厅默认列表显示，也不注入智能体引用）",
+                              "This workspace is ignored (hidden from default list and excluded from agent citations)",
+                            )}
+                          </Text>
+                        </View>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={tr("恢复此 Workspace", "Restore workspace")}
+                          disabled={toggleIgnoredWorkspaceMutation.isPending}
+                          onPress={handleToggleIgnoreCurrentWorkspace}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 5,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: theme.colors.accent,
+                            backgroundColor: `${theme.colors.accent}1a`,
+                            opacity: toggleIgnoredWorkspaceMutation.isPending
+                              ? 0.55
+                              : 1,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: "600",
+                              color: theme.colors.accent,
+                            }}
+                          >
+                            {tr("恢复", "Restore")}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    )}
+
+                    {/* Direct Manual Push Strip (visible without opening More Actions) */}
+                    {hasEntries &&
+                      !rwikiMissing &&
+                      githubPagesQuery.data?.isGithubRemote && (
+                        <View
+                          style={{
+                            width: "100%",
+                            padding: 12,
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                            gap: 8,
+                          }}
+                        >
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              flexWrap: "wrap",
+                              gap: 6,
+                            }}
+                          >
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 6,
+                                flexShrink: 1,
+                              }}
+                            >
+                              <Icon
+                                name="UploadCloud"
+                                size={13}
+                                color={theme.colors.accent}
+                              />
+                              <Text
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: "600",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {tr("手动推送发布", "Manual Publish")}
+                              </Text>
+                              {githubPagesQuery.data.pagesEnabled === true && (
+                                <View
+                                  style={{
+                                    paddingHorizontal: 5,
+                                    paddingVertical: 1,
+                                    borderRadius: 4,
+                                    backgroundColor: `${theme.colors.statusSuccess}1c`,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: "600",
+                                      color: theme.colors.statusSuccess,
+                                    }}
+                                  >
+                                    {tr("Pages 已上线", "Pages Live")}
+                                  </Text>
+                                </View>
+                              )}
+                            </View>
+                            {githubPagesQuery.data.pagesUrl ? (
+                              <ExternalLink
+                                href={githubPagesQuery.data.pagesUrl}
+                                accessibilityLabel={tr(
+                                  "打开在线 GitHub Pages Wiki",
+                                  "Open live GitHub Pages Wiki",
+                                )}
+                              >
+                                <Text
+                                  numberOfLines={1}
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: theme.colors.accent,
+                                  }}
+                                >
+                                  {githubPagesQuery.data.pagesUrl}
+                                </Text>
+                              </ExternalLink>
+                            ) : null}
+                          </View>
+
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 8,
+                            }}
+                          >
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={tr(
+                                "手动推送到 GitHub Pages",
+                                "Manual push to GitHub Pages",
+                              )}
+                              disabled={githubPagesPublishMutation.isPending}
+                              onPress={() =>
+                                githubPagesPublishMutation.mutate()
+                              }
+                              style={{
+                                flex: 1,
+                                minWidth: 140,
+                                paddingVertical: 8,
+                                paddingHorizontal: 12,
+                                borderRadius: 8,
+                                backgroundColor: theme.colors.accent,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                gap: 6,
+                                opacity: githubPagesPublishMutation.isPending
+                                  ? 0.55
+                                  : 1,
+                              }}
+                            >
+                              <Icon
+                                name={
+                                  githubPagesPublishMutation.isPending
+                                    ? "Loader"
+                                    : "UploadCloud"
+                                }
+                                size={13}
+                                color={theme.colors.accentForeground}
+                              />
+                              <Text
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: "600",
+                                  color: theme.colors.accentForeground,
+                                }}
+                              >
+                                {githubPagesPublishMutation.isPending
+                                  ? tr("正在推送 Pages...", "Publishing Pages...")
+                                  : tr("手动推送 Pages", "Push to Pages")}
+                              </Text>
+                            </Pressable>
+
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={tr(
+                                "手动推送到 GitHub Wiki",
+                                "Manual push to GitHub Wiki",
+                              )}
+                              disabled={githubSyncPushMutation.isPending}
+                              onPress={() => githubSyncPushMutation.mutate()}
+                              style={{
+                                paddingVertical: 8,
+                                paddingHorizontal: 12,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface2,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                gap: 6,
+                                opacity: githubSyncPushMutation.isPending
+                                  ? 0.55
+                                  : 1,
+                              }}
+                            >
+                              <Icon
+                                name={
+                                  githubSyncPushMutation.isPending
+                                    ? "Loader"
+                                    : "GitBranch"
+                                }
+                                size={13}
+                                color={theme.colors.foreground}
+                              />
+                              <Text
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: "500",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {githubSyncPushMutation.isPending
+                                  ? tr("正在推送 Wiki...", "Pushing Wiki...")
+                                  : tr("手动推送 Wiki", "Push to Wiki")}
+                              </Text>
+                            </Pressable>
+                          </View>
+
+                          {githubPagesQuery.data.lastPublishAt && (
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                fontSize: 10.5,
+                                color: githubPagesQuery.data.lastPublishOk
+                                  ? theme.colors.statusSuccess
+                                  : theme.colors.statusDanger,
+                              }}
+                            >
+                              {tr("上次推送", "Last push")}:{" "}
+                              {formatDateTime(
+                                githubPagesQuery.data.lastPublishAt,
+                              )}
+                              {githubPagesQuery.data.lastPublishPages !== null
+                                ? tr(
+                                    ` · ${githubPagesQuery.data.lastPublishPages} 页`,
+                                    ` · ${githubPagesQuery.data.lastPublishPages} pages`,
+                                  )
+                                : ""}
+                            </Text>
+                          )}
+                        </View>
+                      )}
 
                     {/* "更多操作 ▾" Collapsible Drawer (Qoder Screen 3) */}
                     <Pressable
@@ -3848,6 +5321,7 @@ export function WikiView({
                               action: "generate",
                               language: activeLanguage,
                               replanCatalog: true,
+                              customPrompt: effectiveCustomPrompt,
                             })
                           }
                           style={{
@@ -3985,6 +5459,631 @@ export function WikiView({
                           />
                         </View>
 
+                        {/* 触发历史与手动测试 */}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={tr("查看自动更新触发历史", "View Auto-Update Trigger History")}
+                          onPress={openTriggersView}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 9,
+                            gap: 8,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <Icon
+                              name="History"
+                              size={13}
+                              color={
+                                overview?.lastAutoOk === false
+                                  ? theme.colors.statusDanger
+                                  : theme.colors.foregroundMuted
+                              }
+                            />
+                            <Text
+                              style={{
+                                fontSize: 12.5,
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              {tr("触发历史与手动测试", "Trigger History & Test")}
+                            </Text>
+                          </View>
+                          <Text
+                            style={{
+                              fontSize: 11.5,
+                              color:
+                                overview?.lastAutoOk === false
+                                  ? theme.colors.statusDanger
+                                  : overview?.hooksAutoRunning
+                                    ? theme.colors.accent
+                                    : theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {overview?.hooksAutoRunning
+                              ? tr("后台运行中", "Running")
+                              : overview?.lastAutoOk === false
+                                ? tr("上次执行失败", "Last run failed")
+                                : (overview?.hooksPendingEvents ?? 0) > 0
+                                  ? tr(
+                                      `待更新 ${overview?.hooksPendingEvents}`,
+                                      `${overview?.hooksPendingEvents} pending`,
+                                    )
+                                  : tr("查看记录", "View history")}
+                          </Text>
+                        </Pressable>
+
+                        {/* GitHub Pages 全自动发布（0 点击：推送 gh-pages + API 自动开启 Pages） */}
+                        <View
+                          style={{
+                            paddingVertical: 10,
+                            gap: 8,
+                            borderBottomWidth: 1,
+                            borderBottomColor: theme.colors.border,
+                          }}
+                        >
+                          <View style={{ gap: 3 }}>
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                flexWrap: "wrap",
+                                gap: 6,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 13,
+                                  fontWeight: "600",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {tr(
+                                  "GitHub Pages 全自动发布",
+                                  "GitHub Pages Auto-Publish",
+                                )}
+                              </Text>
+                              <View
+                                style={{
+                                  paddingHorizontal: 5,
+                                  paddingVertical: 1,
+                                  borderRadius: 4,
+                                  backgroundColor: `${theme.colors.statusSuccess}1c`,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: "600",
+                                    color: theme.colors.statusSuccess,
+                                  }}
+                                >
+                                  {tr("推荐 · 0 点击", "Recommended · 0-Click")}
+                                </Text>
+                              </View>
+                              {githubPagesQuery.data?.pagesEnabled === true && (
+                                <View
+                                  style={{
+                                    paddingHorizontal: 5,
+                                    paddingVertical: 1,
+                                    borderRadius: 4,
+                                    backgroundColor: `${theme.colors.statusSuccess}1c`,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: "600",
+                                      color: theme.colors.statusSuccess,
+                                    }}
+                                  >
+                                    {tr("Pages 已开启", "Pages Live")}
+                                  </Text>
+                                </View>
+                              )}
+                              {githubPagesQuery.data?.autoPublishEnabled && (
+                                <View
+                                  style={{
+                                    paddingHorizontal: 5,
+                                    paddingVertical: 1,
+                                    borderRadius: 4,
+                                    backgroundColor: `${theme.colors.accent}1c`,
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: "600",
+                                      color: theme.colors.accent,
+                                    }}
+                                  >
+                                    {tr("生成后自动发", "Auto-Publish ON")}
+                                  </Text>
+                                </View>
+                              )}
+                            </View>
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                color: theme.colors.foregroundMuted,
+                              }}
+                            >
+                              {githubPagesQuery.data?.isGithubRemote
+                                ? tr(
+                                    "无需手动 Create first page：自动构建静态 Wiki（多级目录 / ⌘K 搜索 / 深浅色 / Mermaid），推送 gh-pages 并通过 GitHub API 自动开启 Pages",
+                                    "Zero manual setup: renders static Wiki (tree nav / ⌘K search / light-dark / Mermaid), pushes gh-pages & enables Pages via GitHub API",
+                                  )
+                                : tr(
+                                    "当前目录未检测到 GitHub 远端仓库（origin）",
+                                    "No GitHub origin remote detected for this repository",
+                                  )}
+                            </Text>
+                            {githubPagesQuery.data?.pagesUrl ? (
+                              <ExternalLink
+                                href={githubPagesQuery.data.pagesUrl}
+                                accessibilityLabel={tr(
+                                  "打开在线 GitHub Pages Wiki",
+                                  "Open live GitHub Pages Wiki",
+                                )}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11,
+                                    color: theme.colors.accent,
+                                  }}
+                                >
+                                  {tr("访问地址", "Live URL")}:{" "}
+                                  {githubPagesQuery.data.pagesUrl}
+                                </Text>
+                              </ExternalLink>
+                            ) : null}
+                            {githubPagesQuery.data?.lastPublishAt && (
+                              <Text
+                                numberOfLines={2}
+                                style={{
+                                  fontSize: 10.5,
+                                  color: githubPagesQuery.data.lastPublishOk
+                                    ? theme.colors.statusSuccess
+                                    : theme.colors.statusDanger,
+                                }}
+                              >
+                                {tr("上次发布", "Last publish")}:{" "}
+                                {formatDateTime(
+                                  githubPagesQuery.data.lastPublishAt,
+                                )}
+                                {githubPagesQuery.data.lastPublishMessage
+                                  ? ` · ${githubPagesQuery.data.lastPublishMessage}`
+                                  : ""}
+                              </Text>
+                            )}
+                          </View>
+
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 6,
+                            }}
+                          >
+                            {githubPagesQuery.data?.isGithubRemote && (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={tr(
+                                  "一键发布到 GitHub Pages",
+                                  "Publish to GitHub Pages now",
+                                )}
+                                disabled={
+                                  githubPagesPublishMutation.isPending ||
+                                  !githubPagesQuery.data?.hasKnowledge
+                                }
+                                onPress={() => githubPagesPublishMutation.mutate()}
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 5,
+                                  borderRadius: 6,
+                                  backgroundColor: theme.colors.accent,
+                                  opacity:
+                                    githubPagesPublishMutation.isPending ||
+                                    !githubPagesQuery.data?.hasKnowledge
+                                      ? 0.5
+                                      : 1,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11.5,
+                                    fontWeight: "600",
+                                    color: theme.colors.accentForeground,
+                                  }}
+                                >
+                                  {githubPagesPublishMutation.isPending
+                                    ? tr("发布中...", "Publishing...")
+                                    : tr("一键发布 Pages", "Publish Pages")}
+                                </Text>
+                              </Pressable>
+                            )}
+
+                            {githubPagesQuery.data?.isGithubRemote && (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={tr(
+                                  "切换生成后自动发布到 GitHub Pages",
+                                  "Toggle auto-publish to GitHub Pages",
+                                )}
+                                disabled={
+                                  githubPagesAutoPublishMutation.isPending
+                                }
+                                onPress={() =>
+                                  githubPagesAutoPublishMutation.mutate(
+                                    !githubPagesQuery.data?.autoPublishEnabled,
+                                  )
+                                }
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 5,
+                                  borderRadius: 6,
+                                  borderWidth: 1,
+                                  borderColor: githubPagesQuery.data
+                                    ?.autoPublishEnabled
+                                    ? theme.colors.accent
+                                    : theme.colors.border,
+                                  backgroundColor: githubPagesQuery.data
+                                    ?.autoPublishEnabled
+                                    ? `${theme.colors.accent}1a`
+                                    : theme.colors.surface2,
+                                  opacity: githubPagesAutoPublishMutation.isPending
+                                    ? 0.55
+                                    : 1,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11.5,
+                                    fontWeight: "600",
+                                    color: githubPagesQuery.data
+                                      ?.autoPublishEnabled
+                                      ? theme.colors.accent
+                                      : theme.colors.foreground,
+                                  }}
+                                >
+                                  {githubPagesQuery.data?.autoPublishEnabled
+                                    ? tr("自动发布：已开启", "Auto-Publish: ON")
+                                    : tr("自动发布：已关闭", "Auto-Publish: OFF")}
+                                </Text>
+                              </Pressable>
+                            )}
+
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={tr(
+                                "生成或更新 GitHub Pages 自动部署工作流",
+                                "Generate or update GitHub Pages Actions workflow",
+                              )}
+                              disabled={githubPagesWorkflowMutation.isPending}
+                              onPress={() => githubPagesWorkflowMutation.mutate()}
+                              style={{
+                                paddingHorizontal: 10,
+                                paddingVertical: 5,
+                                borderRadius: 6,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface2,
+                                opacity: githubPagesWorkflowMutation.isPending
+                                  ? 0.55
+                                  : 1,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: "600",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {githubPagesWorkflowMutation.isPending
+                                  ? tr("写入中...", "Writing...")
+                                  : githubPagesQuery.data?.workflowExists
+                                    ? tr("更新 Pages 工作流", "Update Pages CI")
+                                    : tr("生成 Pages 工作流", "Setup Pages CI")}
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
+
+                        {/* GitHub Wiki 同步（直连推送 + GitHub Actions） */}
+                        <View
+                          style={{
+                            paddingVertical: 10,
+                            gap: 8,
+                          }}
+                        >
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <View style={{ flex: 1, gap: 3 }}>
+                              <View
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                  gap: 6,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 13,
+                                    color: theme.colors.foreground,
+                                  }}
+                                >
+                                  {tr(
+                                    "GitHub Wiki 同步",
+                                    "GitHub Wiki Sync",
+                                  )}
+                                </Text>
+                                {githubSyncQuery.data?.wikiRepoInitialized ===
+                                  false && (
+                                  <View
+                                    style={{
+                                      paddingHorizontal: 5,
+                                      paddingVertical: 1,
+                                      borderRadius: 4,
+                                      backgroundColor: `${theme.colors.statusWarning}22`,
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: 10,
+                                        fontWeight: "600",
+                                        color: theme.colors.statusWarning,
+                                      }}
+                                    >
+                                      {tr("Wiki 首页未初始化", "Wiki Not Init")}
+                                    </Text>
+                                  </View>
+                                )}
+                                {githubSyncQuery.data?.workflowExists && (
+                                  <View
+                                    style={{
+                                      paddingHorizontal: 5,
+                                      paddingVertical: 1,
+                                      borderRadius: 4,
+                                      backgroundColor:
+                                        githubSyncQuery.data.workflowTracked &&
+                                        !githubSyncQuery.data.workflowDirty
+                                          ? `${theme.colors.statusSuccess}1c`
+                                          : `${theme.colors.statusWarning}20`,
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: 10,
+                                        fontWeight: "600",
+                                        color:
+                                          githubSyncQuery.data.workflowTracked &&
+                                          !githubSyncQuery.data.workflowDirty
+                                            ? theme.colors.statusSuccess
+                                            : theme.colors.statusWarning,
+                                      }}
+                                    >
+                                      {githubSyncQuery.data.workflowTracked &&
+                                      !githubSyncQuery.data.workflowDirty
+                                        ? tr("Actions 已提交", "Actions Active")
+                                        : tr("Actions 未提交推送", "Actions Uncommitted")}
+                                    </Text>
+                                  </View>
+                                )}
+                                {githubSyncQuery.data?.autoPushEnabled && (
+                                  <View
+                                    style={{
+                                      paddingHorizontal: 5,
+                                      paddingVertical: 1,
+                                      borderRadius: 4,
+                                      backgroundColor: `${theme.colors.accent}1c`,
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: 10,
+                                        fontWeight: "600",
+                                        color: theme.colors.accent,
+                                      }}
+                                    >
+                                      {tr("生成后自动推", "Auto-Push ON")}
+                                    </Text>
+                                  </View>
+                                )}
+                              </View>
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  color: theme.colors.foregroundMuted,
+                                }}
+                              >
+                                {githubSyncQuery.data?.wikiRepoInitialized ===
+                                false
+                                  ? tr(
+                                      `GitHub Wiki 仓库尚未创建：请先打开 ${githubSyncQuery.data.wikiUrl} 点一次「Create the first page」初始化首页，之后即可一键或自动推送`,
+                                      `GitHub Wiki repo not initialized yet: open ${githubSyncQuery.data.wikiUrl} and click "Create the first page" once to enable pushing`,
+                                    )
+                                  : githubSyncQuery.data?.workflowExists &&
+                                      (!githubSyncQuery.data.workflowTracked ||
+                                        githubSyncQuery.data.workflowDirty ||
+                                        githubSyncQuery.data
+                                          .uncommittedKnowledgeCount > 0)
+                                    ? tr(
+                                        `检测到 ${!githubSyncQuery.data.workflowTracked || githubSyncQuery.data.workflowDirty ? "sync-wiki.yml" : ""}${(!githubSyncQuery.data.workflowTracked || githubSyncQuery.data.workflowDirty) && githubSyncQuery.data.uncommittedKnowledgeCount > 0 ? " 和 " : ""}${githubSyncQuery.data.uncommittedKnowledgeCount > 0 ? `${githubSyncQuery.data.uncommittedKnowledgeCount} 个 Wiki 文件` : ""}尚未 git commit/push（Actions 需提交推送后触发）；也可直接点「立即推送」直推到 GitHub Wiki`,
+                                        `Uncommitted ${!githubSyncQuery.data.workflowTracked || githubSyncQuery.data.workflowDirty ? "sync-wiki.yml / " : ""}${githubSyncQuery.data.uncommittedKnowledgeCount} wiki file(s) — Actions triggers after git push, or use "Push Now" directly`,
+                                      )
+                                    : githubSyncQuery.data?.isGithubRemote
+                                      ? tr(
+                                          `支持本地直推到 ${githubSyncQuery.data.ownerRepo}/wiki 或通过 GitHub Actions 自动同步`,
+                                          `Push directly to ${githubSyncQuery.data.ownerRepo}/wiki or sync via GitHub Actions`,
+                                        )
+                                      : tr(
+                                          "当前目录未检测到 GitHub 远端仓库（origin）",
+                                          "No GitHub origin remote detected for this repository",
+                                        )}
+                              </Text>
+                              {githubSyncQuery.data?.lastPushAt && (
+                                <Text
+                                  numberOfLines={2}
+                                  style={{
+                                    fontSize: 10.5,
+                                    color: githubSyncQuery.data.lastPushOk
+                                      ? theme.colors.statusSuccess
+                                      : theme.colors.statusDanger,
+                                  }}
+                                >
+                                  {tr("上次推送", "Last push")}:{" "}
+                                  {formatDateTime(
+                                    githubSyncQuery.data.lastPushAt,
+                                  )}
+                                  {githubSyncQuery.data.lastPushMessage
+                                    ? ` · ${githubSyncQuery.data.lastPushMessage}`
+                                    : ""}
+                                </Text>
+                              )}
+                            </View>
+                          </View>
+
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                              gap: 6,
+                            }}
+                          >
+                            {githubSyncQuery.data?.isGithubRemote && (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={tr(
+                                  "立即推送到 GitHub Wiki",
+                                  "Push to GitHub Wiki now",
+                                )}
+                                disabled={
+                                  githubSyncPushMutation.isPending ||
+                                  !githubSyncQuery.data?.hasKnowledge
+                                }
+                                onPress={() => githubSyncPushMutation.mutate()}
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 5,
+                                  borderRadius: 6,
+                                  backgroundColor: theme.colors.accent,
+                                  opacity:
+                                    githubSyncPushMutation.isPending ||
+                                    !githubSyncQuery.data?.hasKnowledge
+                                      ? 0.5
+                                      : 1,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11.5,
+                                    fontWeight: "600",
+                                    color: theme.colors.accentForeground,
+                                  }}
+                                >
+                                  {githubSyncPushMutation.isPending
+                                    ? tr("推送中...", "Pushing...")
+                                    : tr("立即推送 Wiki", "Push Now")}
+                                </Text>
+                              </Pressable>
+                            )}
+
+                            {githubSyncQuery.data?.isGithubRemote && (
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel={tr(
+                                  "切换生成后自动推送到 GitHub Wiki",
+                                  "Toggle auto-push to GitHub Wiki",
+                                )}
+                                disabled={githubSyncAutoPushMutation.isPending}
+                                onPress={() =>
+                                  githubSyncAutoPushMutation.mutate(
+                                    !githubSyncQuery.data?.autoPushEnabled,
+                                  )
+                                }
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 5,
+                                  borderRadius: 6,
+                                  borderWidth: 1,
+                                  borderColor: githubSyncQuery.data
+                                    ?.autoPushEnabled
+                                    ? theme.colors.accent
+                                    : theme.colors.border,
+                                  backgroundColor: githubSyncQuery.data
+                                    ?.autoPushEnabled
+                                    ? `${theme.colors.accent}1a`
+                                    : theme.colors.surface2,
+                                  opacity: githubSyncAutoPushMutation.isPending
+                                    ? 0.55
+                                    : 1,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 11.5,
+                                    fontWeight: "600",
+                                    color: githubSyncQuery.data?.autoPushEnabled
+                                      ? theme.colors.accent
+                                      : theme.colors.foreground,
+                                  }}
+                                >
+                                  {githubSyncQuery.data?.autoPushEnabled
+                                    ? tr("自动推送：已开启", "Auto-Push: ON")
+                                    : tr("自动推送：已关闭", "Auto-Push: OFF")}
+                                </Text>
+                              </Pressable>
+                            )}
+
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={tr(
+                                "生成或更新 GitHub Actions 自动同步工作流",
+                                "Generate or update GitHub Actions Wiki sync workflow",
+                              )}
+                              disabled={githubSyncInstallMutation.isPending}
+                              onPress={() => githubSyncInstallMutation.mutate()}
+                              style={{
+                                paddingHorizontal: 10,
+                                paddingVertical: 5,
+                                borderRadius: 6,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface2,
+                                opacity: githubSyncInstallMutation.isPending
+                                  ? 0.55
+                                  : 1,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: "600",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {githubSyncInstallMutation.isPending
+                                  ? tr("写入中...", "Writing...")
+                                  : githubSyncQuery.data?.workflowExists
+                                    ? tr("更新 Actions 工作流", "Update Actions")
+                                    : tr("生成 Actions 工作流", "Setup Actions")}
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
+
                         {/* 智能体引用 */}
                         <View
                           style={{
@@ -4028,6 +6127,49 @@ export function WikiView({
                           />
                         </View>
 
+                        {/* 忽略此 Workspace */}
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 10,
+                            gap: 10,
+                          }}
+                        >
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <Text
+                              style={{
+                                fontSize: 13,
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              {tr("忽略此 Workspace", "Ignore This Workspace")}
+                            </Text>
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                color: theme.colors.foregroundMuted,
+                              }}
+                            >
+                              {tr(
+                                "从 Repo Wiki 默认列表隐藏，停止后台轮询与智能体引用（可在大厅「已忽略」随时恢复）",
+                                "Hide from default Repo Wiki list, stop polling & agent citations (restore anytime from Lobby → Ignored)",
+                              )}
+                            </Text>
+                          </View>
+                          <PillToggle
+                            value={isCurrentWorkspaceIgnored}
+                            disabled={toggleIgnoredWorkspaceMutation.isPending}
+                            theme={theme}
+                            accessibilityLabel={tr(
+                              "切换忽略此 Workspace",
+                              "Toggle Ignore This Workspace",
+                            )}
+                            onPress={handleToggleIgnoreCurrentWorkspace}
+                          />
+                        </View>
+
                         <View
                           style={{
                             height: 1,
@@ -4040,7 +6182,7 @@ export function WikiView({
                         <Pressable
                           accessibilityRole="button"
                           accessibilityLabel={tr("查看运行日志", "View Run Logs")}
-                          onPress={() => setLogsModalOpen(true)}
+                          onPress={openLogsView}
                           style={{
                             flexDirection: "row",
                             alignItems: "center",
@@ -4136,178 +6278,129 @@ export function WikiView({
               ) : null}
             </View>
           )}
+
+          {/* Draggable Splitter Handle for Wiki Assistant */}
+          {chatDrawerOpen && (
+            <View
+              {...(compact
+                ? chatHeightSplitterPanResponder.panHandlers
+                : chatWidthSplitterPanResponder.panHandlers)}
+              accessibilityLabel={
+                compact
+                  ? tr("拖动调整 Wiki 助手高度", "Drag to resize Wiki Assistant height")
+                  : tr("拖动调整 Wiki 助手宽度", "Drag to resize Wiki Assistant width")
+              }
+              style={
+                compact
+                  ? {
+                      height: 10,
+                      marginVertical: -5,
+                      zIndex: 10,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                    }
+                  : {
+                      width: 10,
+                      marginHorizontal: -5,
+                      zIndex: 10,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                    }
+              }
+            >
+              <View
+                style={
+                  compact
+                    ? {
+                        position: "absolute",
+                        left: 0,
+                        right: 0,
+                        height: isResizingChat ? 2 : 1,
+                        backgroundColor: isResizingChat
+                          ? theme.colors.accent
+                          : theme.colors.border,
+                      }
+                    : {
+                        position: "absolute",
+                        top: 0,
+                        bottom: 0,
+                        width: isResizingChat ? 2 : 1,
+                        backgroundColor: isResizingChat
+                          ? theme.colors.accent
+                          : theme.colors.border,
+                      }
+                }
+              />
+              <View
+                style={
+                  compact
+                    ? {
+                        width: 28,
+                        height: 3,
+                        borderRadius: 2,
+                        backgroundColor: isResizingChat
+                          ? theme.colors.accent
+                          : theme.colors.surface2,
+                      }
+                    : {
+                        width: 3,
+                        height: 28,
+                        borderRadius: 2,
+                        backgroundColor: isResizingChat
+                          ? theme.colors.accent
+                          : theme.colors.surface2,
+                      }
+                }
+              />
+            </View>
+          )}
+
+          {/* Right Column: Lightweight Wiki Assistant Chat & Edit Tools */}
+          {chatDrawerOpen && (
+            <WikiChatDrawer
+              theme={theme}
+              rootPath={selectedRoot}
+              language={activeLanguage}
+              initialized={initialized}
+              activeEntryId={selectedEntryId}
+              compact={compact}
+              width={chatWidth}
+              height={chatHeight}
+              isExpanded={isChatExpanded}
+              onToggleExpand={handleToggleChatExpand}
+              onClose={() => setChatDrawerOpen(false)}
+              onOpenEntry={(id) => handleOpenEntry(id)}
+              onWikiMutated={(mutatedEntryId, refreshTriggered) => {
+                void queryClient.invalidateQueries({
+                  queryKey: ["repowiki", "overview", selectedRoot],
+                });
+                void queryClient.invalidateQueries({
+                  queryKey: ["repowiki", "read", selectedRoot],
+                });
+                if (mutatedEntryId) {
+                  void queryClient.invalidateQueries({
+                    queryKey: [
+                      "repowiki",
+                      "read",
+                      selectedRoot,
+                      activeLanguage,
+                      mutatedEntryId,
+                    ],
+                  });
+                }
+                if (refreshTriggered) {
+                  void queryClient.invalidateQueries({
+                    queryKey: ["repowiki", "job-status", selectedRoot],
+                  });
+                }
+              }}
+            />
+          )}
         </View>
       )}
 
-      {/* Logs Modal */}
-      <Modal
-        title={tr("Repo Wiki 运行日志", "Repo Wiki Run Logs")}
-        open={logsModalOpen}
-        onOpenChange={setLogsModalOpen}
-      >
-        <Modal.Content>
-          <View style={{ gap: 14 }}>
-            {activeJob && (
-              <View
-                style={{
-                  padding: 12,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  gap: 6,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 13,
-                    fontWeight: "600",
-                    color: theme.colors.foreground,
-                  }}
-                >
-                  {tr(
-                    `最近任务：rwiki ${activeJob.action}（${activeJob.status}）`,
-                    `Latest Job: rwiki ${activeJob.action} (${activeJob.status})`,
-                  )}
-                </Text>
-                <Text
-                  style={{
-                    fontSize: 12,
-                    color: theme.colors.foregroundMuted,
-                  }}
-                >
-                  {activeJob.summary}
-                </Text>
-                {activeJob.outputTail ? (
-                  <Text
-                    style={{
-                      fontSize: 11.5,
-                      color: theme.colors.foreground,
-                      fontFamily: "monospace",
-                    }}
-                  >
-                    {activeJob.outputTail}
-                  </Text>
-                ) : null}
-              </View>
-            )}
-
-            <View style={{ gap: 6 }}>
-              <Text
-                style={{
-                  fontSize: 13,
-                  fontWeight: "600",
-                  color: theme.colors.foreground,
-                }}
-              >
-                {tr("历史运行记录（.rwiki/runs）", "Run History (.rwiki/runs)")}
-              </Text>
-              {(overview?.runs.length ?? 0) === 0 ? (
-                <Text
-                  style={{
-                    fontSize: 12,
-                    color: theme.colors.foregroundMuted,
-                  }}
-                >
-                  {tr("暂无历史运行记录", "No historical runs yet")}
-                </Text>
-              ) : (
-                overview!.runs.map((run) => (
-                  <View
-                    key={run.id}
-                    style={{
-                      padding: 10,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface1,
-                      flexDirection: "row",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 8,
-                    }}
-                  >
-                    <View style={{ flex: 1, gap: 2 }}>
-                      <Text
-                        style={{
-                          fontSize: 12.5,
-                          fontWeight: "600",
-                          color: theme.colors.foreground,
-                        }}
-                      >
-                        {run.command || "run"} · {run.id}
-                      </Text>
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          color: theme.colors.foregroundMuted,
-                        }}
-                      >
-                        {run.executor || "-"}
-                        {run.model ? ` / ${run.model}` : ""} ·{" "}
-                        {formatDateTime(run.startedAt, locale) ||
-                          run.startedAt ||
-                          ""}
-                      </Text>
-                    </View>
-                    <Text
-                      style={{
-                        fontSize: 11.5,
-                        fontWeight: "600",
-                        color:
-                          run.status === "succeeded" || run.status === "ok"
-                            ? theme.colors.statusSuccess
-                            : run.status === "failed"
-                              ? theme.colors.statusDanger
-                              : theme.colors.foregroundMuted,
-                      }}
-                    >
-                      {run.status || "unknown"}
-                    </Text>
-                  </View>
-                ))
-              )}
-            </View>
-
-            {(jobQuery.data?.latestRunLogs.length ?? 0) > 0 && (
-              <View style={{ gap: 6 }}>
-                <Text
-                  style={{
-                    fontSize: 13,
-                    fontWeight: "600",
-                    color: theme.colors.foreground,
-                  }}
-                >
-                  {tr("最新运行事件日志", "Latest Run Event Logs")}
-                </Text>
-                <View
-                  style={{
-                    padding: 10,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                    gap: 4,
-                  }}
-                >
-                  {jobQuery.data!.latestRunLogs.map((line, i) => (
-                    <Text
-                      key={i}
-                      style={{
-                        fontSize: 11,
-                        color: theme.colors.foregroundMuted,
-                        fontFamily: "monospace",
-                      }}
-                    >
-                      {line}
-                    </Text>
-                  ))}
-                </View>
-              </View>
-            )}
-          </View>
-        </Modal.Content>
-      </Modal>
       {/* Directory / Git Scanner Modal */}
       <DirectoryScannerModal
         open={scannerModalOpen}

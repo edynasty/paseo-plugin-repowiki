@@ -86,9 +86,13 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
   const fetchPaseoProviders = useRpc(wikiPaseoProvidersRpc);
 
   const [draft, setDraft] = useState<RepoWikiSettingsValues>(() =>
-    repowikiSettingsSchema.parse({}),
+    settingsState.status === "ready"
+      ? settingsState.values
+      : repowikiSettingsSchema.parse({}),
   );
-  const [hydratedRevision, setHydratedRevision] = useState<string | null>(null);
+  const [hydratedRevision, setHydratedRevision] = useState<string | null>(() =>
+    settingsState.status === "ready" ? settingsState.revision : null,
+  );
   const [dirty, setDirty] = useState(false);
   const [releaseConfirmOpen, setReleaseConfirmOpen] = useState(false);
   const [goConfirmOpen, setGoConfirmOpen] = useState(false);
@@ -470,7 +474,10 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
     }
   };
 
-  if (settingsState.status === "loading") {
+  if (
+    settingsState.status === "loading" ||
+    (settingsState.status === "ready" && hydratedRevision === null)
+  ) {
     return <Loading />;
   }
 
@@ -498,6 +505,7 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
 
   return (
     <View style={{ gap: 20 }}>
+      <View key={hydratedRevision ?? "init"} style={{ gap: 20 }}>
       {/* 1. Environment & Binary */}
       <SettingsSection title={t("settings.sectionEnv")}>
         <SettingsCard>
@@ -1059,6 +1067,7 @@ export function RepoWikiSettingsScreen({ theme }: PluginSurfaceProps) {
           />
         </SettingsCard>
       </SettingsSection>
+      </View>
 
       {/* Separate explicit confirmation modal before running `go install` */}
       <Modal

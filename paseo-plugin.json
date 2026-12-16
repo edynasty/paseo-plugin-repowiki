@@ -4,14 +4,22 @@
   "description": "Browse, search, verify, and generate bilingual RepoWiki (.rwiki) knowledge for every Paseo project, with a dedicated Projects + Wiki sidebar view, workspace panel, and unified executor settings.",
   "icon": "assets/icon.png",
   "media": [
-    "assets/screenshot-en.png"
+    "assets/screenshot-en.png",
+    "assets/screenshot-reader-assistant.png",
+    "assets/screenshot-stats.png",
+    "assets/screenshot-triggers.png",
+    "assets/screenshot-github-pages.png"
   ],
   "translations": {
     "zh-CN": {
       "name": "RepoWiki 知识库",
-      "description": "为每个 Paseo 项目提供双语 RepoWiki 知识库阅读、全文检索、增量更新与左侧 Wiki 视图，并在插件设置页统一配置模型 Provider / Agent CLI 与运行预算。",
+      "description": "为每个 Paseo 项目提供双语 RepoWiki 知识库阅读、AI 编辑助手、统计看板、自动更新触发历史、一键 GitHub Pages 发布与工作区忽略管理。",
       "media": [
-        "assets/screenshot-zh-CN.png"
+        "assets/screenshot-zh-CN.png",
+        "assets/screenshot-reader-assistant.png",
+        "assets/screenshot-stats.png",
+        "assets/screenshot-triggers.png",
+        "assets/screenshot-github-pages.png"
       ]
     }
   },

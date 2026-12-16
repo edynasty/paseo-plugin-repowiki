@@ -21,7 +21,16 @@ import type {
   wikiExportConfigGetRpc,
   wikiExportConfigSaveRpc,
   wikiExportRpc,
+  wikiGithubPagesAutoPublishRpc,
+  wikiGithubPagesInstallWorkflowRpc,
+  wikiGithubPagesPublishRpc,
+  wikiGithubPagesStatusRpc,
+  wikiGithubSyncAutoPushRpc,
+  wikiGithubSyncInstallRpc,
+  wikiGithubSyncPushRpc,
+  wikiGithubSyncStatusRpc,
   wikiHooksToggleRpc,
+  wikiIgnoredWorkspacesSetRpc,
   wikiInstallRwikiRpc,
   wikiJobStatusRpc,
   wikiOverviewRpc,
@@ -37,6 +46,9 @@ import type {
   wikiRunActionRpc,
   wikiScanDirectoriesRpc,
   wikiSearchRpc,
+  wikiStatsRpc,
+  wikiTriggerAutoUpdateRpc,
+  wikiTriggerHistoryRpc,
   wikiVerifyRpc,
 } from "../shared/rpc";
 import { listAntigravityAccounts } from "./agy-accounts";
@@ -51,6 +63,17 @@ import {
   runWikiExport,
   validateExportTargetDir,
 } from "./export-engine";
+import {
+  inspectGithubPagesSync,
+  installGithubPagesWorkflow,
+  publishGithubPagesNow,
+} from "./github-pages-sync";
+import {
+  inspectGithubWikiSync,
+  installGithubWikiSyncWorkflow,
+  pushGithubWikiNow,
+} from "./github-wiki-sync";
+import { computeWikiStats } from "./stats";
 import {
   getSecondaryLangWorkspaceDir,
   listAvailableLanguages,
@@ -72,13 +95,18 @@ import {
 } from "./rwiki";
 import {
   findCompositeByRootPath,
+  getCustomGenerationPrompt,
   getSpaceExportConfig,
   readWorkspaceRegistry,
   removeCustomProject,
   removeProjectSpaceFolder,
   saveSpaceExportConfig,
   scanDirectories,
+  setCustomGenerationPrompt,
+  setGithubPagesAutoPublish,
+  setGithubWikiAutoPush,
   setProjectActiveSpace,
+  setWorkspaceIgnored,
   upsertCustomProjects,
   upsertProjectSpaceFolders,
 } from "./workspace-registry";
@@ -202,6 +230,44 @@ function normalizeCounts(raw?: RawCounts | null) {
     unknown: Number(raw?.unknown ?? 0),
     invalid: Number(raw?.invalid ?? 0),
   };
+}
+
+interface RawRunSummaryTask {
+  id?: string;
+  status?: string;
+  error?: string;
+  errorCode?: string;
+}
+
+interface RawRunSummaryFile {
+  executor?: string;
+  requestedModel?: string;
+  observedModel?: string;
+  seconds?: number;
+  tasks?: RawRunSummaryTask[];
+}
+
+const SAFE_RUN_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+async function readRunSummarySafe(
+  stateDir: string,
+  runId: string,
+): Promise<RawRunSummaryFile | null> {
+  if (!stateDir || !runId || !SAFE_RUN_ID_RE.test(runId)) return null;
+  try {
+    const runsBase = await fs.realpath(path.join(stateDir, "runs"));
+    const summaryPath = path.resolve(runsBase, runId, "summary.json");
+    const rel = path.relative(runsBase, summaryPath);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    const st = await fs.lstat(summaryPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 2 * 1024 * 1024) {
+      return null;
+    }
+    const raw = await fs.readFile(summaryPath, "utf8");
+    return parseJsonSafe<RawRunSummaryFile>(raw);
+  } catch {
+    return null;
+  }
 }
 
 export function createHandlers(
@@ -490,20 +556,33 @@ export function createHandlers(
 
       const target = await resolveWikiTarget(input.rootPath, input.language);
 
-      // Always inspect git hooks on the real repository root (fast ~0.2s, never hangs on full plan)
-      const hooksRes = await execRwiki(
+      // Start git hooks inspection & saved custom prompt lookup in parallel with overview/runs
+      const hooksPromise = execRwiki(
         bin.path,
         ["-C", input.rootPath, "--json", "hooks", "status"],
         { timeoutMs: 6_000, allowNonZero: true },
       );
-      const hooksJson = parseJsonSafe<{
-        summary?: { mode?: string };
-      }>(hooksRes.stdout);
-      const hooksMode = hooksJson?.summary?.mode || "none";
+      const customPromptPromise = getCustomGenerationPrompt(
+        input.rootPath,
+        target.effectiveLanguage,
+      ).catch(() => null);
 
       // If user switched to a secondary language that has NOT been generated yet,
       // return an empty uninitialized overview for that language immediately!
       if (target.isSecondary && !target.initialized) {
+        const [hooksRes, customPrompt] = await Promise.all([
+          hooksPromise,
+          customPromptPromise,
+        ]);
+        const hooksJson = parseJsonSafe<{
+          summary?: {
+            mode?: string;
+            lastAuto?: { ok?: boolean; time?: string };
+          };
+          autoUpdateConfigured?: boolean;
+          autoRunning?: boolean;
+          pendingEvents?: number;
+        }>(hooksRes.stdout);
         return {
           rwikiAvailable: true,
           rwikiVersion: bin.version,
@@ -522,24 +601,61 @@ export function createHandlers(
           catalog: [],
           runs: [],
           activeRunId: "",
-          hooksMode,
+          hooksMode: hooksJson?.summary?.mode || "none",
+          hooksAutoConfigured: Boolean(hooksJson?.autoUpdateConfigured),
+          hooksAutoRunning: Boolean(hooksJson?.autoRunning),
+          hooksPendingEvents:
+            typeof hooksJson?.pendingEvents === "number"
+              ? hooksJson.pendingEvents
+              : 0,
+          lastAutoOk:
+            typeof hooksJson?.summary?.lastAuto?.ok === "boolean"
+              ? hooksJson.summary.lastAuto.ok
+              : null,
+          lastAutoAt: hooksJson?.summary?.lastAuto?.time ?? null,
+          customPrompt,
           updatedAt: null,
           error: null,
         };
       }
 
       const effectiveRoot = target.effectiveRoot;
-      const [overviewRes, runsRes, updatedAt] = await Promise.all([
-        execRwiki(bin.path, ["-C", effectiveRoot, "--json", "overview"], {
-          timeoutMs: 10_000,
-          allowNonZero: true,
-        }),
-        execRwiki(bin.path, ["-C", effectiveRoot, "--json", "runs"], {
-          timeoutMs: 8_000,
-          allowNonZero: true,
-        }),
-        getLatestWikiUpdatedAt(effectiveRoot),
-      ]);
+      const [hooksRes, customPrompt, overviewRes, runsRes, updatedAt] =
+        await Promise.all([
+          hooksPromise,
+          customPromptPromise,
+          execRwiki(bin.path, ["-C", effectiveRoot, "--json", "overview"], {
+            timeoutMs: 10_000,
+            allowNonZero: true,
+          }),
+          execRwiki(bin.path, ["-C", effectiveRoot, "--json", "runs"], {
+            timeoutMs: 8_000,
+            allowNonZero: true,
+          }),
+          getLatestWikiUpdatedAt(effectiveRoot),
+        ]);
+
+      const hooksJson = parseJsonSafe<{
+        summary?: {
+          mode?: string;
+          lastAuto?: { ok?: boolean; time?: string };
+        };
+        autoUpdateConfigured?: boolean;
+        autoRunning?: boolean;
+        pendingEvents?: number;
+      }>(hooksRes.stdout);
+      const hooksMode = hooksJson?.summary?.mode || "none";
+      const hooksAutoConfigured = Boolean(hooksJson?.autoUpdateConfigured);
+      const hooksAutoRunning = Boolean(hooksJson?.autoRunning);
+      const hooksPendingEvents =
+        typeof hooksJson?.pendingEvents === "number"
+          ? hooksJson.pendingEvents
+          : 0;
+      const lastAutoOk =
+        typeof hooksJson?.summary?.lastAuto?.ok === "boolean"
+          ? hooksJson.summary.lastAuto.ok
+          : null;
+      const lastAutoAt = hooksJson?.summary?.lastAuto?.time ?? null;
 
       const overviewJson = parseJsonSafe<{
         project?: {
@@ -650,6 +766,12 @@ export function createHandlers(
         runs,
         activeRunId: runsJson?.active ?? "",
         hooksMode,
+        hooksAutoConfigured,
+        hooksAutoRunning,
+        hooksPendingEvents,
+        lastAutoOk,
+        lastAutoAt,
+        customPrompt,
         updatedAt,
         error: initialized ? parseErr : null,
       };
@@ -671,15 +793,26 @@ export function createHandlers(
         throw new Error(`当前语言 (${target.effectiveLanguage}) 尚未生成 Wiki`);
       }
 
-      const [readRes, sourcesRes] = await Promise.all([
-        execRwiki(bin.path, ["-C", target.effectiveRoot, "--json", "read", "--", safeEntryId], {
-          timeoutMs: 12_000,
-        }),
-        execRwiki(bin.path, ["-C", target.effectiveRoot, "--json", "sources", "--", safeEntryId], {
-          timeoutMs: 12_000,
-          allowNonZero: true,
-        }),
-      ]);
+      let readRes = await execRwiki(
+        bin.path,
+        ["-C", target.effectiveRoot, "--json", "read", "--no-drift", "--", safeEntryId],
+        { timeoutMs: 12_000, allowNonZero: true },
+      );
+      if (
+        readRes.exitCode !== 0 &&
+        `${readRes.stderr}\n${readRes.stdout}`.includes("no-drift")
+      ) {
+        readRes = await execRwiki(
+          bin.path,
+          ["-C", target.effectiveRoot, "--json", "read", "--", safeEntryId],
+          { timeoutMs: 12_000 },
+        );
+      } else if (readRes.exitCode !== 0) {
+        throw new Error(
+          (readRes.stderr || readRes.stdout).trim() ||
+            `Failed to read entry "${input.entryId}"`,
+        );
+      }
 
       const readJson = parseJsonSafe<{
         id?: string;
@@ -699,13 +832,6 @@ export function createHandlers(
           tokens?: number;
         }>;
         content?: string;
-      }>(readRes.stdout);
-
-      if (!readJson) {
-        throw new Error(`Failed to parse rwiki read output for "${input.entryId}"`);
-      }
-
-      const sourcesJson = parseJsonSafe<{
         sources?: Array<{
           ref?: string;
           path?: string;
@@ -713,7 +839,32 @@ export function createHandlers(
           lines?: string;
           current?: string;
         }>;
-      }>(sourcesRes.stdout);
+      }>(readRes.stdout);
+
+      if (!readJson) {
+        throw new Error(`Failed to parse rwiki read output for "${input.entryId}"`);
+      }
+
+      // Newer rwiki builds return `sources` directly inside `read --json`,
+      // avoiding a second full `rwiki sources` subprocess invocation.
+      let rawSources = readJson.sources;
+      if (rawSources === undefined) {
+        const sourcesRes = await execRwiki(
+          bin.path,
+          ["-C", target.effectiveRoot, "--json", "sources", "--", safeEntryId],
+          { timeoutMs: 12_000, allowNonZero: true },
+        );
+        const sourcesJson = parseJsonSafe<{
+          sources?: Array<{
+            ref?: string;
+            path?: string;
+            state?: string;
+            lines?: string;
+            current?: string;
+          }>;
+        }>(sourcesRes.stdout);
+        rawSources = sourcesJson?.sources ?? [];
+      }
 
       return {
         id: readJson.id ?? input.entryId,
@@ -733,7 +884,7 @@ export function createHandlers(
           tokens: s.tokens,
         })),
         content: readJson.content ?? "",
-        sources: (sourcesJson?.sources ?? []).map((s) => ({
+        sources: (rawSources ?? []).map((s) => ({
           ref: String(s.ref ?? s.path ?? ""),
           path: String(s.path ?? ""),
           state: String(s.state ?? "unknown"),
@@ -868,12 +1019,34 @@ export function createHandlers(
         );
       }
 
+      let effectiveCustomPrompt: string | undefined;
+      if (input.customPrompt !== undefined) {
+        const trimmed = input.customPrompt.trim();
+        await setCustomGenerationPrompt(
+          input.rootPath,
+          target.effectiveLanguage,
+          trimmed,
+        ).catch(() => {});
+        effectiveCustomPrompt = trimmed || undefined;
+      } else if (
+        input.action === "init" ||
+        input.action === "generate" ||
+        input.action === "update"
+      ) {
+        const saved = await getCustomGenerationPrompt(
+          input.rootPath,
+          target.effectiveLanguage,
+        ).catch(() => null);
+        effectiveCustomPrompt = saved || undefined;
+      }
+
       const snap = await jobManager.startAction(settings, {
         ...input,
         only: safeOnly,
         language: target.effectiveLanguage,
         effectiveRoot: target.effectiveRoot,
         jobKey,
+        customPrompt: effectiveCustomPrompt,
         privateMode:
           target.isSecondary || comp.composite?.mode === "composite-mirror"
             ? true
@@ -1254,6 +1427,289 @@ export function createHandlers(
       };
     },
 
+    async triggerHistory(
+      input: RpcInput<typeof wikiTriggerHistoryRpc>,
+    ): Promise<RpcOutput<typeof wikiTriggerHistoryRpc>> {
+      const settings = await readCurrentSettings(settingsHandle);
+      const bin = await resolveRwikiBinary(settings.rwikiPath);
+      if (!bin.available) {
+        return {
+          ok: false,
+          error: `rwiki binary not found (${bin.path})`,
+          hooksMode: "none",
+          complete: false,
+          coversProject: false,
+          autoUpdateConfigured: false,
+          autoRunning: false,
+          pendingEvents: 0,
+          hooksDir: "",
+          stateDir: "",
+          lastUpdateMark: null,
+          events: [],
+          autoHistory: [],
+          logTail: "",
+        };
+      }
+
+      const res = await execRwiki(
+        bin.path,
+        ["-C", input.rootPath, "--json", "hooks", "status"],
+        { timeoutMs: 8_000, allowNonZero: true },
+      );
+
+      interface RawHooksStatus {
+        summary?: {
+          mode?: string;
+          complete?: boolean;
+          coversProject?: boolean;
+          dir?: string;
+          lastUpdate?: {
+            seq?: number;
+            head?: string;
+            time?: string;
+            by?: string;
+          };
+          lastAuto?: {
+            time?: string;
+            ok?: boolean;
+            run?: string;
+            published?: number;
+            failed?: number;
+            stopped?: string;
+            error?: string;
+            triggerEvent?: string;
+            head?: string;
+            branch?: string;
+            durationSeconds?: number;
+            executor?: string;
+            model?: string;
+            failedTasks?: string[];
+          };
+        };
+        pendingEvents?: number;
+        autoRunning?: boolean;
+        autoUpdateConfigured?: boolean;
+        stateDir?: string;
+        events?: Array<{
+          seq?: number;
+          time?: string;
+          event?: string;
+          head?: string;
+          prev?: string;
+          branch?: string;
+          detail?: string;
+        }>;
+        autoHistory?: Array<{
+          time?: string;
+          ok?: boolean;
+          run?: string;
+          published?: number;
+          failed?: number;
+          stopped?: string;
+          error?: string;
+          triggerEvent?: string;
+          head?: string;
+          branch?: string;
+          durationSeconds?: number;
+          executor?: string;
+          model?: string;
+          failedTasks?: string[];
+        }>;
+        logTail?: string;
+      }
+
+      const parsed = parseJsonSafe<RawHooksStatus>(res.stdout);
+      if (!parsed) {
+        const errMsg =
+          (res.stderr || res.stdout).trim() ||
+          "无法获取 Git Hooks 触发历史（当前目录可能不是 Git 仓库）";
+        return {
+          ok: false,
+          error: errMsg,
+          hooksMode: "none",
+          complete: false,
+          coversProject: false,
+          autoUpdateConfigured: false,
+          autoRunning: false,
+          pendingEvents: 0,
+          hooksDir: "",
+          stateDir: "",
+          lastUpdateMark: null,
+          events: [],
+          autoHistory: [],
+          logTail: "",
+        };
+      }
+
+      const sum = parsed.summary;
+      const markSeq = sum?.lastUpdate?.seq ?? 0;
+      const stateDir = parsed.stateDir ?? "";
+
+      const events = (parsed.events ?? [])
+        .filter((e) => typeof e.seq === "number" && Boolean(e.event))
+        .map((e) => ({
+          seq: e.seq!,
+          time: e.time ?? "",
+          event: e.event!,
+          head: e.head,
+          prev: e.prev,
+          branch: e.branch,
+          detail: e.detail,
+          covered: markSeq > 0 && e.seq! <= markSeq,
+        }))
+        .reverse();
+
+      const rawAutoList =
+        parsed.autoHistory && parsed.autoHistory.length > 0
+          ? parsed.autoHistory
+          : sum?.lastAuto
+            ? [sum.lastAuto]
+            : [];
+
+      const autoHistory = await Promise.all(
+        [...rawAutoList].reverse().map(async (item) => {
+          let failedTasks = Array.isArray(item.failedTasks)
+            ? [...item.failedTasks]
+            : [];
+          let executor = item.executor;
+          let model = item.model;
+          let durationSeconds = item.durationSeconds;
+
+          // Enrich legacy autoHistory records from <stateDir>/runs/<run>/summary.json
+          if (
+            item.run &&
+            stateDir &&
+            (failedTasks.length === 0 || !executor || !model)
+          ) {
+            const runSum = await readRunSummarySafe(stateDir, item.run);
+            if (runSum) {
+              if (!executor && runSum.executor) executor = runSum.executor;
+              if (!model) {
+                model = runSum.observedModel || runSum.requestedModel || undefined;
+              }
+              if (durationSeconds === undefined && typeof runSum.seconds === "number") {
+                durationSeconds = Math.round(runSum.seconds * 10) / 10;
+              }
+              if (failedTasks.length === 0 && Array.isArray(runSum.tasks)) {
+                failedTasks = runSum.tasks
+                  .filter((t) => t.status === "failed" || t.status === "rejected")
+                  .map((t) => {
+                    const detail = t.error || t.errorCode || t.status || "failed";
+                    return `${t.id ?? "task"}: ${detail}`;
+                  });
+              }
+            }
+          }
+
+          return {
+            time: item.time ?? "",
+            ok: Boolean(item.ok),
+            run: item.run,
+            published: item.published ?? 0,
+            failed: item.failed ?? 0,
+            stopped: item.stopped,
+            error: item.error,
+            triggerEvent: item.triggerEvent,
+            head: item.head,
+            branch: item.branch,
+            durationSeconds,
+            executor,
+            model,
+            failedTasks,
+          };
+        }),
+      );
+
+      const secrets = settings.apiKey ? [settings.apiKey] : [];
+      const logTail = redactSecrets(parsed.logTail ?? "", secrets);
+
+      return {
+        ok: true,
+        error: null,
+        hooksMode: sum?.mode || "none",
+        complete: Boolean(sum?.complete),
+        coversProject: Boolean(sum?.coversProject),
+        autoUpdateConfigured: Boolean(parsed.autoUpdateConfigured),
+        autoRunning: Boolean(parsed.autoRunning),
+        pendingEvents: parsed.pendingEvents ?? 0,
+        hooksDir: sum?.dir ?? "",
+        stateDir,
+        lastUpdateMark:
+          sum?.lastUpdate && typeof sum.lastUpdate.seq === "number"
+            ? {
+                seq: sum.lastUpdate.seq,
+                head: sum.lastUpdate.head,
+                time: sum.lastUpdate.time ?? "",
+                by: sum.lastUpdate.by ?? "",
+              }
+            : null,
+        events,
+        autoHistory,
+        logTail,
+      };
+    },
+
+    async triggerAutoUpdate(
+      input: RpcInput<typeof wikiTriggerAutoUpdateRpc>,
+    ): Promise<RpcOutput<typeof wikiTriggerAutoUpdateRpc>> {
+      const settings = await readCurrentSettings(settingsHandle);
+      const bin = await resolveRwikiBinary(settings.rwikiPath);
+      if (!bin.available) {
+        return {
+          ok: false,
+          triggered: false,
+          alreadyRunning: false,
+          message: `未检测到 rwiki CLI (${bin.path})`,
+        };
+      }
+
+      const args = ["-C", input.rootPath, "--json", "hooks", "trigger"];
+      let res = await execRwiki(bin.path, args, {
+        timeoutMs: 10_000,
+        allowNonZero: true,
+      });
+
+      if (
+        res.exitCode !== 0 &&
+        settings.syncToRwikiConfig &&
+        settings.executorMode !== "rwiki-config" &&
+        `${res.stderr}\n${res.stdout}`.includes("default executor")
+      ) {
+        const synced = await syncSettingsToRwikiConfig(settings);
+        if (synced.ok) {
+          res = await execRwiki(bin.path, args, {
+            timeoutMs: 10_000,
+            allowNonZero: true,
+          });
+        }
+      }
+
+      if (res.exitCode !== 0) {
+        const rawErr = (res.stderr || res.stdout).trim() || "触发自动更新失败";
+        return {
+          ok: false,
+          triggered: false,
+          alreadyRunning: false,
+          message: rawErr,
+        };
+      }
+
+      const parsed = parseJsonSafe<{
+        triggered?: boolean;
+        alreadyRunning?: boolean;
+      }>(res.stdout);
+      const alreadyRunning = Boolean(parsed?.alreadyRunning);
+      const triggered = Boolean(parsed?.triggered);
+      return {
+        ok: true,
+        triggered,
+        alreadyRunning,
+        message: alreadyRunning
+          ? "已记录手动触发事件，后台自动更新正在运行并会自动处理"
+          : "已触发后台自动更新，请稍后刷新查看最新执行记录",
+      };
+    },
+
     async installRwiki(
       input: RpcInput<typeof wikiInstallRwikiRpc>,
     ): Promise<RpcOutput<typeof wikiInstallRwikiRpc>> {
@@ -1365,9 +1821,16 @@ export function createHandlers(
       const reg = await readWorkspaceRegistry();
       return {
         customProjects: reg.customProjects,
+        ignoredWorkspaces: reg.ignoredWorkspaces,
         projectSpaces: reg.projectSpaces,
         exportConfigs: reg.exportConfigs,
       };
+    },
+
+    async ignoredWorkspacesSet(
+      input: RpcInput<typeof wikiIgnoredWorkspacesSetRpc>,
+    ): Promise<RpcOutput<typeof wikiIgnoredWorkspacesSetRpc>> {
+      return setWorkspaceIgnored(input.rootPath, input.ignored);
     },
 
     async customProjectsUpsert(
@@ -1503,6 +1966,78 @@ export function createHandlers(
       }
       const saved = await saveSpaceExportConfig(input.rootPath, input.config);
       return { ok: true, error: null, config: saved };
+    },
+
+    async githubSyncStatus(
+      input: RpcInput<typeof wikiGithubSyncStatusRpc>,
+    ): Promise<RpcOutput<typeof wikiGithubSyncStatusRpc>> {
+      return inspectGithubWikiSync(input.rootPath, {
+        probeRemote: input.probeRemote,
+      });
+    },
+
+    async githubSyncInstall(
+      input: RpcInput<typeof wikiGithubSyncInstallRpc>,
+    ): Promise<RpcOutput<typeof wikiGithubSyncInstallRpc>> {
+      return installGithubWikiSyncWorkflow(input.rootPath, input.branches);
+    },
+
+    async githubSyncPush(
+      input: RpcInput<typeof wikiGithubSyncPushRpc>,
+    ): Promise<RpcOutput<typeof wikiGithubSyncPushRpc>> {
+      return pushGithubWikiNow(input.rootPath);
+    },
+
+    async githubSyncAutoPush(
+      input: RpcInput<typeof wikiGithubSyncAutoPushRpc>,
+    ): Promise<RpcOutput<typeof wikiGithubSyncAutoPushRpc>> {
+      const enabled = await setGithubWikiAutoPush(input.rootPath, input.enabled);
+      return { ok: true, enabled };
+    },
+
+    async githubPagesStatus(
+      input: RpcInput<typeof wikiGithubPagesStatusRpc>,
+    ): Promise<RpcOutput<typeof wikiGithubPagesStatusRpc>> {
+      return inspectGithubPagesSync(input.rootPath, {
+        probeRemote: input.probeRemote,
+      });
+    },
+
+    async githubPagesPublish(
+      input: RpcInput<typeof wikiGithubPagesPublishRpc>,
+    ): Promise<RpcOutput<typeof wikiGithubPagesPublishRpc>> {
+      return publishGithubPagesNow(input.rootPath, {
+        branch: input.branch,
+      });
+    },
+
+    async githubPagesAutoPublish(
+      input: RpcInput<typeof wikiGithubPagesAutoPublishRpc>,
+    ): Promise<RpcOutput<typeof wikiGithubPagesAutoPublishRpc>> {
+      const enabled = await setGithubPagesAutoPublish(
+        input.rootPath,
+        input.enabled,
+      );
+      return { ok: true, enabled };
+    },
+
+    async githubPagesInstallWorkflow(
+      input: RpcInput<typeof wikiGithubPagesInstallWorkflowRpc>,
+    ): Promise<RpcOutput<typeof wikiGithubPagesInstallWorkflowRpc>> {
+      return installGithubPagesWorkflow(input.rootPath, input.branches);
+    },
+
+    async stats(
+      input: RpcInput<typeof wikiStatsRpc>,
+    ): Promise<RpcOutput<typeof wikiStatsRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      const lang = validateLanguageParam(input.language);
+      const target = await resolveWikiTarget(input.rootPath, lang);
+      return computeWikiStats(
+        target.effectiveRoot,
+        target.effectiveLanguage || currentSettings.defaultLanguage || "zh-CN",
+        currentSettings,
+      );
     },
   };
 }

@@ -181,6 +181,7 @@ function SidebarProjectGroup({
   dismiss,
   summaryMap,
   projectSpaces,
+  ignoredSet,
   openScreen,
 }: {
   projectRef: ProjectRef;
@@ -190,6 +191,7 @@ function SidebarProjectGroup({
   dismiss(): void;
   summaryMap: Record<string, ProjectWikiSummary>;
   projectSpaces: Record<string, ProjectSpacesConfig> | undefined;
+  ignoredSet: Set<string>;
   openScreen(input: PluginOpenScreenInput): void;
 }) {
   const { tr } = useUiLocale();
@@ -202,8 +204,11 @@ function SidebarProjectGroup({
 
   if (!project) return null;
 
+  const isIgnored = ignoredSet.has(normalizeRootKey(project.rootPath));
   const spaces = getSpacesForRoot(projectSpaces, project.rootPath);
-  const summary = resolveSidebarSummary(project.rootPath, summaryMap, spaces);
+  const summary = isIgnored
+    ? undefined
+    : resolveSidebarSummary(project.rootPath, summaryMap, spaces);
   const generating = Boolean(summary?.generating);
   const initialized = Boolean(summary?.initialized);
   const wikiIconColor = generating
@@ -260,50 +265,38 @@ function SidebarProjectGroup({
           </Text>
         </Pressable>
 
-        {/* Project-level Wiki icon button */}
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={tr(`打开 ${project.displayName} 项目 Wiki`, `Open ${project.displayName} Wiki`)}
-          onPress={() => {
-            openScreen({
-              screenId: "wiki",
-              params: {
-                rootPath: project.rootPath,
-                projectName: project.displayName,
-              },
-            });
-            dismiss();
-          }}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 3,
-            paddingHorizontal: 5,
-            paddingVertical: 3,
-            borderRadius: 6,
-            backgroundColor:
-              generating || initialized ? theme.colors.surface2 : "transparent",
-          }}
-        >
-          <Icon
-            name={generating ? "Loader" : "BookOpen"}
-            size={13}
-            color={wikiIconColor}
-          />
-          {generating ? (
-            <Text
-              style={{
-                fontSize: 10,
-                fontWeight: "600",
-                color: wikiIconColor,
-              }}
-            >
-              {(summary?.generatingTotal ?? 0) > 0
-                ? `${summary?.generatingCompleted ?? 0}/${summary?.generatingTotal}`
-                : tr("生成中", "Generating")}
-            </Text>
-          ) : (
-            initialized && (
+        {/* Project-level Wiki icon button (hidden when workspace is ignored) */}
+        {!isIgnored && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={tr(`打开 ${project.displayName} 项目 Wiki`, `Open ${project.displayName} Wiki`)}
+            onPress={() => {
+              openScreen({
+                screenId: "wiki",
+                params: {
+                  rootPath: project.rootPath,
+                  projectName: project.displayName,
+                },
+              });
+              dismiss();
+            }}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 3,
+              paddingHorizontal: 5,
+              paddingVertical: 3,
+              borderRadius: 6,
+              backgroundColor:
+                generating || initialized ? theme.colors.surface2 : "transparent",
+            }}
+          >
+            <Icon
+              name={generating ? "Loader" : "BookOpen"}
+              size={13}
+              color={wikiIconColor}
+            />
+            {generating ? (
               <Text
                 style={{
                   fontSize: 10,
@@ -311,11 +304,25 @@ function SidebarProjectGroup({
                   color: wikiIconColor,
                 }}
               >
-                {summary!.counts.total}
+                {(summary?.generatingTotal ?? 0) > 0
+                  ? `${summary?.generatingCompleted ?? 0}/${summary?.generatingTotal}`
+                  : tr("生成中", "Generating")}
               </Text>
-            )
-          )}
-        </Pressable>
+            ) : (
+              initialized && (
+                <Text
+                  style={{
+                    fontSize: 10,
+                    fontWeight: "600",
+                    color: wikiIconColor,
+                  }}
+                >
+                  {summary!.counts.total}
+                </Text>
+              )
+            )}
+          </Pressable>
+        )}
 
         {/* New workspace button */}
         <Pressable
@@ -382,24 +389,48 @@ export function createProjectsWikiSidebarView(
     });
     const registry = registryQuery.data;
 
+    const ignoredSet = useMemo(
+      () => new Set((registry?.ignoredWorkspaces ?? []).map(normalizeRootKey)),
+      [registry?.ignoredWorkspaces],
+    );
+
     const customProjects = useMemo(() => {
       const paseoNorms = new Set(knownRoots.map(normalizeRootKey));
-      return (registry?.customProjects ?? []).filter(
-        (cp) => !paseoNorms.has(normalizeRootKey(cp.rootPath)),
-      );
-    }, [knownRoots, registry?.customProjects]);
+      return (registry?.customProjects ?? []).filter((cp) => {
+        const norm = normalizeRootKey(cp.rootPath);
+        return !paseoNorms.has(norm) && !ignoredSet.has(norm);
+      });
+    }, [knownRoots, registry?.customProjects, ignoredSet]);
 
     const sortedRoots = useMemo(() => {
-      const set = new Set<string>(knownRoots);
-      for (const cp of registry?.customProjects ?? []) {
-        set.add(cp.rootPath);
+      const set = new Set<string>();
+      for (const root of knownRoots) {
+        if (!ignoredSet.has(normalizeRootKey(root))) {
+          set.add(root);
+        }
       }
-      for (const spaces of Object.values(registry?.projectSpaces ?? {})) {
-        for (const c of spaces.composites) set.add(c.rootPath);
-        for (const f of spaces.folders) set.add(f.path);
+      for (const cp of registry?.customProjects ?? []) {
+        if (!ignoredSet.has(normalizeRootKey(cp.rootPath))) {
+          set.add(cp.rootPath);
+        }
+      }
+      for (const [projRoot, spaces] of Object.entries(
+        registry?.projectSpaces ?? {},
+      )) {
+        if (ignoredSet.has(normalizeRootKey(projRoot))) continue;
+        for (const c of spaces.composites) {
+          if (!ignoredSet.has(normalizeRootKey(c.rootPath))) {
+            set.add(c.rootPath);
+          }
+        }
+        for (const f of spaces.folders) {
+          if (!ignoredSet.has(normalizeRootKey(f.path))) {
+            set.add(f.path);
+          }
+        }
       }
       return [...set].sort();
-    }, [knownRoots, registry]);
+    }, [knownRoots, registry, ignoredSet]);
 
     const summariesQuery = useQuery({
       queryKey: ["repowiki", "summaries", sortedRoots],
@@ -453,6 +484,7 @@ export function createProjectsWikiSidebarView(
                   dismiss={dismiss}
                   summaryMap={summaryMap}
                   projectSpaces={registry?.projectSpaces}
+                  ignoredSet={ignoredSet}
                   openScreen={openScreen}
                 />
               ))}

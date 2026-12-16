@@ -21,6 +21,8 @@ import {
   type ProjectWikiSummary,
   wikiCustomProjectsRemoveRpc,
   wikiCustomProjectsUpsertRpc,
+  wikiGithubPagesPublishRpc,
+  wikiIgnoredWorkspacesSetRpc,
   wikiInstallRwikiRpc,
   wikiProjectsSummaryRpc,
   wikiRegistryGetRpc,
@@ -167,7 +169,7 @@ function aggregateProjectSummary(
   return { summary: aggregated, subSpaceCount, compositeCount };
 }
 
-type FilterMode = "all" | "generated" | "ungenerated";
+type FilterMode = "all" | "generated" | "ungenerated" | "ignored";
 type ViewMode = "grid" | "list";
 
 function ProjectMetaRegistrar({
@@ -198,8 +200,13 @@ function ProjectCard({
   viewMode,
   compact,
   theme,
+  isIgnored,
+  isPublishing,
+  isIgnorePending,
   onPress,
   onRemoveCustom,
+  onToggleIgnore,
+  onManualPush,
 }: {
   project: ProjectMeta;
   summary: ProjectWikiSummary | undefined;
@@ -208,8 +215,13 @@ function ProjectCard({
   viewMode: ViewMode;
   compact: boolean;
   theme: PluginTheme;
+  isIgnored?: boolean;
+  isPublishing?: boolean;
+  isIgnorePending?: boolean;
   onPress(): void;
   onRemoveCustom?(): void;
+  onToggleIgnore?(): void;
+  onManualPush?(): void;
 }) {
   const { locale, tr } = useUiLocale();
   const total = summary?.counts.total ?? 0;
@@ -229,26 +241,30 @@ function ProjectCard({
   const needsUpdate = generated && (stale > 0 || invalid > 0);
   const dateText = formatDate(summary?.updatedAt, locale);
 
-  const badgeLabel = generating
-    ? genStage === "catalog_planning"
-      ? tr("规划目录中", "Planning")
-      : genTotal > 0
-        ? tr(`生成中 ${genCompleted}/${genTotal}`, `Generating ${genCompleted}/${genTotal}`)
-        : tr("生成中", "Generating")
-    : !generated
-      ? tr("未生成", "Not generated")
-      : needsUpdate
-        ? tr("待更新", "Needs update")
-        : tr("已生成", "Generated");
-  const badgeColor = generating
-    ? theme.colors.accent
-    : !generated
-      ? theme.colors.foregroundMuted
-      : invalid > 0
-        ? theme.colors.statusDanger
-        : stale > 0
-          ? theme.colors.statusWarning
-          : theme.colors.statusSuccess;
+  const badgeLabel = isIgnored
+    ? tr("已忽略", "Ignored")
+    : generating
+      ? genStage === "catalog_planning"
+        ? tr("规划目录中", "Planning")
+        : genTotal > 0
+          ? tr(`生成中 ${genCompleted}/${genTotal}`, `Generating ${genCompleted}/${genTotal}`)
+          : tr("生成中", "Generating")
+      : !generated
+        ? tr("未生成", "Not generated")
+        : needsUpdate
+          ? tr("待更新", "Needs update")
+          : tr("已生成", "Generated");
+  const badgeColor = isIgnored
+    ? theme.colors.foregroundMuted
+    : generating
+      ? theme.colors.accent
+      : !generated
+        ? theme.colors.foregroundMuted
+        : invalid > 0
+          ? theme.colors.statusDanger
+          : stale > 0
+            ? theme.colors.statusWarning
+            : theme.colors.statusSuccess;
 
   const initialized = generated;
 
@@ -269,6 +285,7 @@ function ProjectCard({
         borderWidth: 1,
         borderColor: generating ? theme.colors.accent : theme.colors.border,
         backgroundColor: theme.colors.surface1,
+        opacity: isIgnored ? 0.82 : 1,
         gap: isList ? 10 : 18,
       }}
     >
@@ -293,14 +310,24 @@ function ProjectCard({
           }}
         >
           <Icon
-            name={generating ? "Loader" : initialized ? "BookOpen" : "Folder"}
+            name={
+              isIgnored
+                ? "EyeOff"
+                : generating
+                  ? "Loader"
+                  : initialized
+                    ? "BookOpen"
+                    : "Folder"
+            }
             size={18}
             color={
-              generating
-                ? theme.colors.accent
-                : initialized
-                  ? theme.colors.statusSuccess
-                  : theme.colors.foregroundMuted
+              isIgnored
+                ? theme.colors.foregroundMuted
+                : generating
+                  ? theme.colors.accent
+                  : initialized
+                    ? theme.colors.statusSuccess
+                    : theme.colors.foregroundMuted
             }
           />
         </View>
@@ -325,52 +352,106 @@ function ProjectCard({
             >
               {project.displayName}
             </Text>
-            {project.isCustom && (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                }}
-              >
-                <View
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              {project.isCustom && (
+                <>
+                  <View
+                    style={{
+                      paddingHorizontal: 6,
+                      paddingVertical: 1.5,
+                      borderRadius: 5,
+                      backgroundColor: theme.colors.surface2,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 10,
+                        color: theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {tr("自定义", "Custom")}
+                    </Text>
+                  </View>
+                  {onRemoveCustom && (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={tr(`从大厅移除 ${project.displayName}`, `Remove ${project.displayName} from lobby`)}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        onRemoveCustom();
+                      }}
+                      style={{ padding: 3 }}
+                    >
+                      <Icon
+                        name="X"
+                        size={12}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                  )}
+                </>
+              )}
+              {onToggleIgnore && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    isIgnored
+                      ? tr(`恢复 ${project.displayName}`, `Restore ${project.displayName}`)
+                      : tr(`忽略 ${project.displayName}`, `Ignore ${project.displayName}`)
+                  }
+                  disabled={isIgnorePending}
+                  onPress={(e) => {
+                    e.stopPropagation?.();
+                    onToggleIgnore();
+                  }}
                   style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 3,
                     paddingHorizontal: 6,
-                    paddingVertical: 1.5,
+                    paddingVertical: 2,
                     borderRadius: 5,
-                    backgroundColor: theme.colors.surface2,
                     borderWidth: 1,
-                    borderColor: theme.colors.border,
+                    borderColor: isIgnored
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                    backgroundColor: isIgnored
+                      ? `${theme.colors.accent}1a`
+                      : theme.colors.surface2,
+                    opacity: isIgnorePending ? 0.5 : 1,
                   }}
                 >
+                  <Icon
+                    name={isIgnored ? "Eye" : "EyeOff"}
+                    size={11}
+                    color={
+                      isIgnored
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted
+                    }
+                  />
                   <Text
                     style={{
-                      fontSize: 10,
-                      color: theme.colors.foregroundMuted,
+                      fontSize: 10.5,
+                      fontWeight: isIgnored ? "600" : "500",
+                      color: isIgnored
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted,
                     }}
                   >
-                    {tr("自定义", "Custom")}
+                    {isIgnored ? tr("恢复", "Restore") : tr("忽略", "Ignore")}
                   </Text>
-                </View>
-                {onRemoveCustom && (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={tr(`从大厅移除 ${project.displayName}`, `Remove ${project.displayName} from lobby`)}
-                    onPress={(e) => {
-                      e.stopPropagation?.();
-                      onRemoveCustom();
-                    }}
-                    style={{ padding: 3 }}
-                  >
-                    <Icon
-                      name="X"
-                      size={12}
-                      color={theme.colors.foregroundMuted}
-                    />
-                  </Pressable>
-                )}
-              </View>
-            )}
+                </Pressable>
+              )}
+            </View>
           </View>
 
           <View
@@ -381,7 +462,18 @@ function ProjectCard({
               gap: 8,
             }}
           >
-            {initialized ? (
+            {isIgnored ? (
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 11.5,
+                  color: theme.colors.foregroundMuted,
+                  fontFamily: "monospace",
+                }}
+              >
+                {project.rootPath}
+              </Text>
+            ) : initialized ? (
               <>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                   <Icon
@@ -471,7 +563,7 @@ function ProjectCard({
         </View>
       </View>
 
-      {/* Bottom Row: Status Pill + Updated Date */}
+      {/* Bottom Row: Status Pill + Manual Push + Updated Date */}
       <View
         style={{
           flexDirection: "row",
@@ -480,52 +572,102 @@ function ProjectCard({
           gap: 8,
         }}
       >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            paddingHorizontal: 9,
-            paddingVertical: 3,
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor:
-              generating || initialized ? badgeColor : theme.colors.border,
-            backgroundColor: theme.colors.surface2,
-          }}
-        >
-          {generating && (
-            <Icon name="Loader" size={11} color={badgeColor} />
-          )}
-          <Text
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View
             style={{
-              fontSize: 11.5,
-              fontWeight: "600",
-              color: badgeColor,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 9,
+              paddingVertical: 3,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor:
+                !isIgnored && (generating || initialized)
+                  ? badgeColor
+                  : theme.colors.border,
+              backgroundColor: theme.colors.surface2,
             }}
           >
-            {badgeLabel}
-          </Text>
+            {!isIgnored && generating && (
+              <Icon name="Loader" size={11} color={badgeColor} />
+            )}
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: "600",
+                color: badgeColor,
+              }}
+            >
+              {badgeLabel}
+            </Text>
+          </View>
+
+          {!isIgnored && initialized && onManualPush && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={tr(
+                `手动推送 ${project.displayName} 到 GitHub Pages`,
+                `Publish ${project.displayName} to GitHub Pages`,
+              )}
+              disabled={isPublishing}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                onManualPush();
+              }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.accent,
+                backgroundColor: `${theme.colors.accent}18`,
+                opacity: isPublishing ? 0.6 : 1,
+              }}
+            >
+              <Icon
+                name={isPublishing ? "Loader" : "UploadCloud"}
+                size={11}
+                color={theme.colors.accent}
+              />
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "600",
+                  color: theme.colors.accent,
+                }}
+              >
+                {isPublishing ? tr("推送中", "Pushing") : tr("推送", "Push")}
+              </Text>
+            </Pressable>
+          )}
         </View>
 
         <Text
           numberOfLines={1}
           style={{
+            flexShrink: 1,
             fontSize: 11.5,
-            color: generating
-              ? theme.colors.accent
-              : theme.colors.foregroundMuted,
+            color:
+              !isIgnored && generating
+                ? theme.colors.accent
+                : theme.colors.foregroundMuted,
           }}
         >
-          {generating
-            ? genLangLabel
-              ? tr(`${genLangLabel} · 正在生成`, `${genLangLabel} · Generating`)
-              : tr("正在生成中...", "Generating...")
-            : dateText
-              ? tr(`更新于 ${dateText}`, `Updated ${dateText}`)
-              : initialized
-                ? tr("已就绪", "Ready")
-                : tr("未初始化", "Not initialized")}
+          {isIgnored
+            ? tr("不参与扫描与智能体引用", "Excluded from Wiki & citations")
+            : generating
+              ? genLangLabel
+                ? tr(`${genLangLabel} · 正在生成`, `${genLangLabel} · Generating`)
+                : tr("正在生成中...", "Generating...")
+              : dateText
+                ? tr(`更新于 ${dateText}`, `Updated ${dateText}`)
+                : initialized
+                  ? tr("已就绪", "Ready")
+                  : tr("未初始化", "Not initialized")}
         </Text>
       </View>
     </Pressable>
@@ -547,6 +689,8 @@ export function WikiLobby({
   const fetchRegistry = useRpc(wikiRegistryGetRpc);
   const upsertCustomProjects = useRpc(wikiCustomProjectsUpsertRpc);
   const removeCustomProject = useRpc(wikiCustomProjectsRemoveRpc);
+  const setWorkspaceIgnored = useRpc(wikiIgnoredWorkspacesSetRpc);
+  const publishGithubPages = useRpc(wikiGithubPagesPublishRpc);
   const installRwiki = useRpc(wikiInstallRwikiRpc);
 
   const [metaMap, setMetaMap] = useState<Record<string, ProjectMeta>>({});
@@ -554,6 +698,8 @@ export function WikiLobby({
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [publishingRoot, setPublishingRoot] = useState<string | null>(null);
+  const [ignoringRoot, setIgnoringRoot] = useState<string | null>(null);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
   const [customPathsInput, setCustomPathsInput] = useState("");
@@ -581,7 +727,13 @@ export function WikiLobby({
     });
   }, []);
 
-  const projects = useMemo(() => {
+  const ignoredSet = useMemo(() => {
+    return new Set(
+      (registry?.ignoredWorkspaces ?? []).map(normalizePathKey),
+    );
+  }, [registry?.ignoredWorkspaces]);
+
+  const allProjects = useMemo(() => {
     const activeKeys = new Set(projectRefs.map((r) => r.key));
     const list: ProjectMeta[] = [];
     const seenRoots = new Set<string>();
@@ -609,17 +761,47 @@ export function WikiLobby({
     return list;
   }, [projectRefs, metaMap, registry?.customProjects]);
 
+  const projects = useMemo(
+    () => allProjects.filter((p) => !ignoredSet.has(normalizePathKey(p.rootPath))),
+    [allProjects, ignoredSet],
+  );
+
+  const ignoredProjects = useMemo(() => {
+    const list: ProjectMeta[] = [];
+    const seen = new Set<string>();
+    for (const p of allProjects) {
+      const norm = normalizePathKey(p.rootPath);
+      if (ignoredSet.has(norm)) {
+        seen.add(norm);
+        list.push(p);
+      }
+    }
+    for (const rawPath of registry?.ignoredWorkspaces ?? []) {
+      const norm = normalizePathKey(rawPath);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      list.push({
+        key: `ignored:${norm}`,
+        rootPath: rawPath,
+        displayName: rawPath.split(/[\\/]/).filter(Boolean).pop() || rawPath,
+      });
+    }
+    return list.sort((a, b) => a.displayName.localeCompare(b.displayName));
+  }, [allProjects, ignoredSet, registry?.ignoredWorkspaces]);
+
   const sortedRoots = useMemo(() => {
     const rootSet = new Set<string>();
     for (const p of projects) {
       rootSet.add(p.rootPath);
       const spaces = getSpacesForProject(registry?.projectSpaces, p.rootPath);
       for (const sub of collectProjectSubRoots(p.rootPath, spaces)) {
-        rootSet.add(sub);
+        if (!ignoredSet.has(normalizePathKey(sub))) {
+          rootSet.add(sub);
+        }
       }
     }
     return [...rootSet].sort();
-  }, [projects, registry?.projectSpaces]);
+  }, [projects, registry?.projectSpaces, ignoredSet]);
 
   const addCustomProjectsMutation = useMutation({
     mutationFn: () => {
@@ -689,6 +871,90 @@ export function WikiLobby({
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const toggleIgnoredMutation = useMutation({
+    mutationFn: (vars: {
+      rootPath: string;
+      displayName: string;
+      ignored: boolean;
+    }) => {
+      setIgnoringRoot(vars.rootPath);
+      return setWorkspaceIgnored({
+        rootPath: vars.rootPath,
+        ignored: vars.ignored,
+      });
+    },
+    onSuccess: async (res, vars) => {
+      if (res.ok) {
+        toast.show(
+          vars.ignored
+            ? tr(
+                `已忽略「${vars.displayName}」（可在「已忽略」标签页随时恢复）`,
+                `Ignored "${vars.displayName}" (restore anytime from Ignored tab)`,
+              )
+            : tr(`已恢复「${vars.displayName}」`, `Restored "${vars.displayName}"`),
+          { variant: "success" },
+        );
+        if (
+          !vars.ignored &&
+          res.ignoredWorkspaces.length === 0 &&
+          filterMode === "ignored"
+        ) {
+          setFilterMode("all");
+        }
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "registry"],
+        });
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "lobby-summaries"],
+        });
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "summaries"],
+        });
+      } else {
+        toast.error(tr("更新忽略状态失败", "Failed to update ignore state"));
+      }
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+    onSettled: () => {
+      setIgnoringRoot(null);
+    },
+  });
+
+  const publishPagesMutation = useMutation({
+    mutationFn: (vars: { rootPath: string; displayName: string }) => {
+      setPublishingRoot(vars.rootPath);
+      return publishGithubPages({ rootPath: vars.rootPath });
+    },
+    onSuccess: async (res, vars) => {
+      if (res.ok) {
+        toast.show(
+          res.pagesUrl
+            ? tr(
+                `「${vars.displayName}」已推送至 GitHub Pages (${res.pages} 页)：${res.pagesUrl}`,
+                `Published "${vars.displayName}" to GitHub Pages (${res.pages} pages): ${res.pagesUrl}`,
+              )
+            : `「${vars.displayName}」${res.message}`,
+          { variant: "success" },
+        );
+        await queryClient.invalidateQueries({
+          queryKey: ["repowiki", "github-pages-status", vars.rootPath],
+        });
+      } else {
+        toast.error(`「${vars.displayName}」${res.message}`);
+      }
+    },
+    onError: (err, vars) => {
+      toast.error(
+        `「${vars.displayName}」${err instanceof Error ? err.message : String(err)}`,
+      );
+    },
+    onSettled: () => {
+      setPublishingRoot(null);
     },
   });
 
@@ -774,11 +1040,28 @@ export function WikiLobby({
       if (isGenerated(p.rootPath)) generated++;
       else ungenerated++;
     }
-    return { all: projects.length, generated, ungenerated };
-  }, [projects, projectAggMap]);
+    return {
+      all: projects.length,
+      generated,
+      ungenerated,
+      ignored: ignoredProjects.length,
+    };
+  }, [projects, ignoredProjects, projectAggMap]);
 
   const filteredProjects = useMemo(() => {
     const q = searchText.trim().toLowerCase();
+    if (filterMode === "ignored") {
+      return ignoredProjects.filter((p) => {
+        if (
+          q &&
+          !p.displayName.toLowerCase().includes(q) &&
+          !p.rootPath.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+        return true;
+      });
+    }
     return projects
       .filter((p) => {
         const gen = isGenerated(p.rootPath);
@@ -811,7 +1094,7 @@ export function WikiLobby({
         if (aHasWiki !== bHasWiki) return aHasWiki - bHasWiki;
         return a.displayName.localeCompare(b.displayName);
       });
-  }, [projects, projectAggMap, filterMode, searchText]);
+  }, [projects, ignoredProjects, projectAggMap, filterMode, searchText]);
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -1138,13 +1421,28 @@ export function WikiLobby({
             gap: 10,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
             {(
               [
-                { key: "all", label: tr(`全部 (${counts.all})`, `All (${counts.all})`) },
-                { key: "generated", label: tr(`已生成 (${counts.generated})`, `Generated (${counts.generated})`) },
-                { key: "ungenerated", label: tr(`未生成 (${counts.ungenerated})`, `Not generated (${counts.ungenerated})`) },
-              ] as const
+                { key: "all" as const, label: tr(`全部 (${counts.all})`, `All (${counts.all})`) },
+                { key: "generated" as const, label: tr(`已生成 (${counts.generated})`, `Generated (${counts.generated})`) },
+                { key: "ungenerated" as const, label: tr(`未生成 (${counts.ungenerated})`, `Not generated (${counts.ungenerated})`) },
+                ...(counts.ignored > 0 || filterMode === "ignored"
+                  ? [
+                      {
+                        key: "ignored" as const,
+                        label: tr(`已忽略 (${counts.ignored})`, `Ignored (${counts.ignored})`),
+                      },
+                    ]
+                  : []),
+              ]
             ).map((tab) => {
               const active = filterMode === tab.key;
               return (
@@ -1230,7 +1528,7 @@ export function WikiLobby({
         </View>
 
         {/* Project Cards */}
-        {summariesQuery.isLoading && projects.length > 0 ? (
+        {filterMode !== "ignored" && summariesQuery.isLoading && projects.length > 0 ? (
           <View style={{ paddingVertical: 32 }}>
             <Loading />
           </View>
@@ -1246,7 +1544,11 @@ export function WikiLobby({
               gap: 8,
             }}
           >
-            <Icon name="BookOpen" size={26} color={theme.colors.foregroundMuted} />
+            <Icon
+              name={filterMode === "ignored" ? "EyeOff" : "BookOpen"}
+              size={26}
+              color={theme.colors.foregroundMuted}
+            />
             <Text
               style={{
                 fontSize: 14,
@@ -1254,20 +1556,34 @@ export function WikiLobby({
                 color: theme.colors.foreground,
               }}
             >
-              {projects.length === 0
-                ? tr("当前 Paseo 还没有打开任何项目", "No projects open in Paseo yet")
-                : tr("没有匹配的 Repo Wiki 项目", "No matching Repo Wiki projects")}
+              {filterMode === "ignored"
+                ? tr("当前没有已忽略的 Workspace", "No ignored workspaces")
+                : allProjects.length === 0
+                  ? tr("当前 Paseo 还没有打开任何项目", "No projects open in Paseo yet")
+                  : projects.length === 0 && ignoredProjects.length > 0
+                    ? tr("所有项目都已被忽略", "All projects are currently ignored")
+                    : tr("没有匹配的 Repo Wiki 项目", "No matching Repo Wiki projects")}
             </Text>
             <Text style={{ fontSize: 12.5, color: theme.colors.foregroundMuted }}>
-              {projects.length === 0
+              {filterMode === "ignored"
                 ? tr(
-                    "在 Paseo 中打开项目后，这里会自动展示项目级 Repo Wiki 卡片。",
-                    "Open a project in Paseo or add a folder above to see its Repo Wiki card here.",
+                    "在项目卡片右上角点「忽略」可隐藏不需要 Wiki 的 Workspace。",
+                    "Click Ignore on any project card to hide workspaces you do not want in Repo Wiki.",
                   )
-                : tr(
-                    "尝试切换上方筛选条件或清空搜索关键词。",
-                    "Try changing the filter or clearing the search box.",
-                  )}
+                : allProjects.length === 0
+                  ? tr(
+                      "在 Paseo 中打开项目后，这里会自动展示项目级 Repo Wiki 卡片。",
+                      "Open a project in Paseo or add a folder above to see its Repo Wiki card here.",
+                    )
+                  : projects.length === 0 && ignoredProjects.length > 0
+                    ? tr(
+                        "可切换到上方「已忽略」标签页随时恢复。",
+                        "Switch to the Ignored tab above to restore any workspace.",
+                      )
+                    : tr(
+                        "尝试切换上方筛选条件或清空搜索关键词。",
+                        "Try changing the filter or clearing the search box.",
+                      )}
             </Text>
           </View>
         ) : (
@@ -1280,6 +1596,7 @@ export function WikiLobby({
           >
             {filteredProjects.map((project) => {
               const agg = projectAggMap[project.rootPath];
+              const cardIgnored = filterMode === "ignored";
               return (
                 <ProjectCard
                   key={project.key}
@@ -1290,6 +1607,15 @@ export function WikiLobby({
                   viewMode={viewMode}
                   compact={compact}
                   theme={theme}
+                  isIgnored={cardIgnored}
+                  isPublishing={
+                    publishPagesMutation.isPending &&
+                    publishingRoot === project.rootPath
+                  }
+                  isIgnorePending={
+                    toggleIgnoredMutation.isPending &&
+                    ignoringRoot === project.rootPath
+                  }
                   onPress={() =>
                     onSelectProject(project.rootPath, project.displayName)
                   }
@@ -1297,6 +1623,22 @@ export function WikiLobby({
                     project.isCustom && project.customId
                       ? () =>
                           removeCustomProjectMutation.mutate(project.customId!)
+                      : undefined
+                  }
+                  onToggleIgnore={() =>
+                    toggleIgnoredMutation.mutate({
+                      rootPath: project.rootPath,
+                      displayName: project.displayName,
+                      ignored: !cardIgnored,
+                    })
+                  }
+                  onManualPush={
+                    !cardIgnored
+                      ? () =>
+                          publishPagesMutation.mutate({
+                            rootPath: project.rootPath,
+                            displayName: project.displayName,
+                          })
                       : undefined
                   }
                 />
