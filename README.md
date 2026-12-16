@@ -65,7 +65,13 @@ go install github.com/edynasty/RepoWiki/cmd/rwiki@latest
 
 ## Installation
 
-Install directly from GitHub via the Paseo CLI:
+Install from the [Paseo Plugin Marketplace](https://paseo.sh/plugins/edynasty/repowiki):
+
+```bash
+paseo plugin add edynasty/repowiki
+```
+
+Or install directly from GitHub via the Paseo CLI:
 
 ```bash
 paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki
@@ -74,7 +80,7 @@ paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki
 Or install a pinned release tag:
 
 ```bash
-paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki/tree/v0.3.0
+paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki/tree/v0.3.1
 ```
 
 Then open **Settings > Plugins > RepoWiki** in Paseo to verify `rwiki` detection and configure your preferred executor (Paseo Provider, Direct API, or local Coding Agent CLI).

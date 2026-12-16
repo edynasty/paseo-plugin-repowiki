@@ -880,18 +880,6 @@ export class WikiJobManager {
       if (input.only?.trim()) {
         args.push("--only", input.only.trim());
       }
-      const trimmedPrompt = input.customPrompt?.trim() || "";
-      if (trimmedPrompt) {
-        tempPromptFile = path.join(
-          os.tmpdir(),
-          `rwiki-prompt-${process.pid}-${crypto.randomUUID()}.txt`,
-        );
-        await fs.writeFile(tempPromptFile, trimmedPrompt, {
-          encoding: "utf8",
-          mode: 0o600,
-        });
-        args.push("--prompt-file", tempPromptFile);
-      }
       if (settings.concurrency > 0) {
         args.push("--concurrency", String(settings.concurrency));
       }
@@ -1026,6 +1014,20 @@ export class WikiJobManager {
           }
           Object.assign(extraEnv, agyAccountEnv);
         }
+      }
+      if (
+        (input.action === "generate" || input.action === "update") &&
+        input.customPrompt?.trim()
+      ) {
+        tempPromptFile = path.join(
+          os.tmpdir(),
+          `rwiki-prompt-${process.pid}-${crypto.randomUUID()}.txt`,
+        );
+        await fs.writeFile(tempPromptFile, input.customPrompt.trim(), {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+        args.push("--prompt-file", tempPromptFile);
       }
     }
 

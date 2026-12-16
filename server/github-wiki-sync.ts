@@ -125,7 +125,7 @@ async function probeGithubWikiRepoInitialized(
       return cached.initialized;
     }
   }
-  const res = await runGitDetailed(cwd, ["ls-remote", wikiGitUrl], 8_000);
+  const res = await runGitDetailed(cwd, ["ls-remote", "--", wikiGitUrl], 8_000);
   if (res.ok) {
     wikiInitProbeCache.set(wikiGitUrl, { initialized: true, checkedAt: now });
     return true;
@@ -148,16 +148,37 @@ export function parseGithubRemoteUrl(remoteUrl: string): {
   wikiUrl: string;
 } | null {
   const raw = remoteUrl.trim();
-  if (!raw) return null;
+  if (!raw || raw.startsWith("-")) return null;
+
+  const isSafeOwnerRepo = (ownerRepo: string): boolean => {
+    const parts = ownerRepo.split("/");
+    if (parts.length !== 2) return false;
+    const [owner, repo] = parts;
+    if (!owner || !repo) return false;
+    if (
+      owner === "." ||
+      owner === ".." ||
+      repo === "." ||
+      repo === ".." ||
+      owner.startsWith("-") ||
+      repo.startsWith("-")
+    ) {
+      return false;
+    }
+    return true;
+  };
 
   // HTTPS / HTTP: https://github.com/owner/repo(.git)
   const httpsMatch = raw.match(
-    /^https?:\/\/(?:[^/@]+@)?([^/]+)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
+    /^https?:\/\/(?:[A-Za-z0-9._:@%-]+@)?([^/]+)\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
   );
   if (httpsMatch) {
     const host = httpsMatch[1].toLowerCase();
     const ownerRepo = httpsMatch[2];
-    if (host === "github.com" || host.endsWith(".github.com")) {
+    if (
+      (host === "github.com" || host.endsWith(".github.com")) &&
+      isSafeOwnerRepo(ownerRepo)
+    ) {
       return {
         host,
         ownerRepo,
@@ -169,12 +190,15 @@ export function parseGithubRemoteUrl(remoteUrl: string): {
 
   // SCP-style SSH: git@github.com:owner/repo(.git)
   const scpMatch = raw.match(
-    /^(?:[^@]+@)?([^:]+):([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/,
+    /^(?:[A-Za-z0-9._][A-Za-z0-9._-]*@)?([A-Za-z0-9.-]+):([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/,
   );
   if (scpMatch) {
     const host = scpMatch[1].toLowerCase();
     const ownerRepo = scpMatch[2];
-    if (host === "github.com" || host.endsWith(".github.com")) {
+    if (
+      (host === "github.com" || host.endsWith(".github.com")) &&
+      isSafeOwnerRepo(ownerRepo)
+    ) {
       return {
         host,
         ownerRepo,
@@ -186,12 +210,15 @@ export function parseGithubRemoteUrl(remoteUrl: string): {
 
   // ssh://git@github.com/owner/repo(.git)
   const sshUrlMatch = raw.match(
-    /^ssh:\/\/(?:[^/@]+@)?([^/:]+)(?::\d+)?\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
+    /^ssh:\/\/(?:[A-Za-z0-9._][A-Za-z0-9._-]*@)?([^/:]+)(?::\d+)?\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
   );
   if (sshUrlMatch) {
     const host = sshUrlMatch[1].toLowerCase();
     const ownerRepo = sshUrlMatch[2];
-    if (host === "github.com" || host.endsWith(".github.com")) {
+    if (
+      (host === "github.com" || host.endsWith(".github.com")) &&
+      isSafeOwnerRepo(ownerRepo)
+    ) {
       return {
         host,
         ownerRepo,
@@ -206,7 +233,12 @@ function sanitizeBranchName(name: string): string {
   const cleaned = name.trim();
   if (!cleaned || cleaned === "HEAD") return "";
   if (!/^[A-Za-z0-9._/-]+$/.test(cleaned)) return "";
-  if (cleaned.includes("..") || cleaned.startsWith("/") || cleaned.endsWith("/")) {
+  if (
+    cleaned.startsWith("-") ||
+    cleaned.includes("..") ||
+    cleaned.startsWith("/") ||
+    cleaned.endsWith("/")
+  ) {
     return "";
   }
   return cleaned;
@@ -796,7 +828,16 @@ async function renderKnowledgeToGithubWikiDir(
   repoName: string,
   headSha: string,
 ): Promise<{ pages: number }> {
-  const knowledgeDir = path.join(rootPath, ".rwiki", "knowledge");
+  const rwikiDir = path.join(rootPath, ".rwiki");
+  const rwikiStat = await fs.lstat(rwikiDir);
+  if (rwikiStat.isSymbolicLink() || !rwikiStat.isDirectory()) {
+    throw new Error(".rwiki is a symbolic link or not a regular directory");
+  }
+  const knowledgeDir = path.join(rwikiDir, "knowledge");
+  const knowledgeStat = await fs.lstat(knowledgeDir);
+  if (knowledgeStat.isSymbolicLink() || !knowledgeStat.isDirectory()) {
+    throw new Error(".rwiki/knowledge is a symbolic link or not a regular directory");
+  }
   const trackedOut = await runGit(rootPath, ["ls-files"]);
   const knownFiles = new Set(
     trackedOut
@@ -820,6 +861,10 @@ async function renderKnowledgeToGithubWikiDir(
       if (item.isDirectory()) {
         await walk(full, prefix ? `${prefix}/${item.name}` : item.name, depth + 1);
       } else if (item.isFile() && item.name.endsWith(".md")) {
+        const st = await fs.lstat(full).catch(() => null);
+        if (!st || st.isSymbolicLink() || !st.isFile() || st.size > 4 * 1024 * 1024) {
+          continue;
+        }
         const rel = prefix ? `${prefix}/${item.name}` : item.name;
         const id = rel.replace(/\.md$/i, "");
         const raw = await fs.readFile(full, "utf8");
@@ -1039,7 +1084,7 @@ async function pushGithubWikiNowInternal(
   try {
     const cloneRes = await runGitDetailed(
       tmpDir,
-      ["clone", "--depth", "1", wikiGitUrl, "."],
+      ["clone", "--depth", "1", "--", wikiGitUrl, "."],
       30_000,
     );
     if (!cloneRes.ok) {
@@ -1110,8 +1155,8 @@ async function pushGithubWikiNowInternal(
       (await runGit(rootPath, ["config", "user.email"])) ||
       "repowiki@users.noreply.github.com";
 
-    await runGitDetailed(tmpDir, ["config", "user.name", userName]);
-    await runGitDetailed(tmpDir, ["config", "user.email", userEmail]);
+    await runGitDetailed(tmpDir, ["config", "--", "user.name", userName]);
+    await runGitDetailed(tmpDir, ["config", "--", "user.email", userEmail]);
     await runGitDetailed(tmpDir, ["add", "-A"]);
 
     const commitMsg = `docs(wiki): sync ${pages} RepoWiki pages (${headSha ? headSha.slice(0, 7) : "local"})`;

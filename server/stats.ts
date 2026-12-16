@@ -460,14 +460,22 @@ export async function computeWikiStats(
     let summary: RawSummaryJson | null = null;
 
     try {
-      const raw = await fs.readFile(path.join(runPath, "run.json"), "utf8");
-      runMeta = parseJsonSafe<RawRunJson>(raw);
+      const runJsonPath = path.join(runPath, "run.json");
+      const st = await fs.lstat(runJsonPath);
+      if (!st.isSymbolicLink() && st.isFile() && st.size <= 4 * 1024 * 1024) {
+        const raw = await fs.readFile(runJsonPath, "utf8");
+        runMeta = parseJsonSafe<RawRunJson>(raw);
+      }
     } catch {
       // ignore missing run.json
     }
     try {
-      const raw = await fs.readFile(path.join(runPath, "summary.json"), "utf8");
-      summary = parseJsonSafe<RawSummaryJson>(raw);
+      const summaryJsonPath = path.join(runPath, "summary.json");
+      const st = await fs.lstat(summaryJsonPath);
+      if (!st.isSymbolicLink() && st.isFile() && st.size <= 4 * 1024 * 1024) {
+        const raw = await fs.readFile(summaryJsonPath, "utf8");
+        summary = parseJsonSafe<RawSummaryJson>(raw);
+      }
     } catch {
       // running or interrupted run may lack summary.json
     }

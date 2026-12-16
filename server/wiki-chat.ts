@@ -16,6 +16,7 @@ import type { RepoWikiSettingsValues } from "../shared/settings";
 import { makeJobKey, resolveWikiTarget } from "./lang-workspace";
 import {
   execRwiki,
+  isValidEnvName,
   parseJsonSafe,
   redactSecrets,
   resolveRwikiBinary,
@@ -69,23 +70,59 @@ export async function resolveKnowledgeEntryPath(
   return { safeId, knowledgeReal, filePath };
 }
 
+async function assertNoSymlinkParentsUnder(
+  knowledgeReal: string,
+  filePath: string,
+): Promise<void> {
+  const relDir = path.relative(knowledgeReal, path.dirname(filePath));
+  if (relDir.startsWith("..") || path.isAbsolute(relDir)) {
+    throw new Error("Target directory escapes .rwiki/knowledge");
+  }
+  if (!relDir || relDir === ".") return;
+  const parts = relDir.split(path.sep).filter(Boolean);
+  let cur = knowledgeReal;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    try {
+      const st = await fs.lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(
+          `Refusing to traverse symlink or non-directory inside .rwiki/knowledge: ${part}`,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        // Remaining segments do not exist yet
+        break;
+      }
+      throw err;
+    }
+  }
+}
+
 export async function readKnowledgeEntrySafe(
   effectiveRoot: string,
   entryId: string,
 ): Promise<{ safeId: string; filePath: string; content: string }> {
-  const { safeId, filePath } = await resolveKnowledgeEntryPath(
+  const { safeId, knowledgeReal, filePath } = await resolveKnowledgeEntryPath(
     effectiveRoot,
     entryId,
   );
+  await assertNoSymlinkParentsUnder(knowledgeReal, filePath);
   const st = await fs.lstat(filePath);
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new Error(`Wiki entry is not a regular file: ${safeId}`);
   }
+  const realFile = await fs.realpath(filePath);
+  const realRel = path.relative(knowledgeReal, realFile);
+  if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    throw new Error("Entry path resolves outside .rwiki/knowledge");
+  }
   if (st.size > MAX_ENTRY_BYTES) {
     throw new Error(`Wiki entry exceeds size limit: ${safeId}`);
   }
-  const content = await fs.readFile(filePath, "utf8");
-  return { safeId, filePath, content };
+  const content = await fs.readFile(realFile, "utf8");
+  return { safeId, filePath: realFile, content };
 }
 
 export async function writeKnowledgeEntryAtomic(
@@ -100,6 +137,8 @@ export async function writeKnowledgeEntryAtomic(
     effectiveRoot,
     entryId,
   );
+  // Reject any existing symlink intermediate directories BEFORE calling mkdir
+  await assertNoSymlinkParentsUnder(knowledgeReal, filePath);
   const parentDir = path.dirname(filePath);
   await fs.mkdir(parentDir, { recursive: true });
   const parentReal = await fs.realpath(parentDir);
@@ -107,8 +146,9 @@ export async function writeKnowledgeEntryAtomic(
   if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
     throw new Error("Target directory escapes .rwiki/knowledge");
   }
+  const confinedTarget = path.join(parentReal, path.basename(filePath));
   try {
-    const existing = await fs.lstat(filePath);
+    const existing = await fs.lstat(confinedTarget);
     if (existing.isSymbolicLink() || !existing.isFile()) {
       throw new Error("Refusing to overwrite symlink or non-regular file");
     }
@@ -123,25 +163,34 @@ export async function writeKnowledgeEntryAtomic(
   );
   await fs.writeFile(tmpPath, content, { encoding: "utf8", mode: 0o600 });
   try {
-    await fs.rename(tmpPath, filePath);
+    await fs.rename(tmpPath, confinedTarget);
   } catch (err) {
     await fs.unlink(tmpPath).catch(() => {});
     throw err;
   }
-  return filePath;
+  return confinedTarget;
 }
 
 async function deleteKnowledgeEntrySafe(
   effectiveRoot: string,
   entryId: string,
 ): Promise<void> {
-  const { filePath } = await resolveKnowledgeEntryPath(effectiveRoot, entryId);
+  const { knowledgeReal, filePath } = await resolveKnowledgeEntryPath(
+    effectiveRoot,
+    entryId,
+  );
+  await assertNoSymlinkParentsUnder(knowledgeReal, filePath);
   try {
     const st = await fs.lstat(filePath);
     if (st.isSymbolicLink() || !st.isFile()) {
       throw new Error("Refusing to delete symlink or non-regular file");
     }
-    await fs.unlink(filePath);
+    const realFile = await fs.realpath(filePath);
+    const realRel = path.relative(knowledgeReal, realFile);
+    if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      throw new Error("Refusing to delete path outside .rwiki/knowledge");
+    }
+    await fs.unlink(realFile);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
       throw err;
@@ -1255,14 +1304,27 @@ export class WikiChatManager {
   ): Promise<{ reply: string; engine: string; model: string }> {
     const baseUrl = (settings.baseUrl || "").trim().replace(/\/+$/, "");
     const model = (settings.model || "").trim();
+    const envVarName = (settings.apiKeyEnv || "").trim();
     const apiKey =
       (settings.apiKey || "").trim() ||
-      (settings.apiKeyEnv ? (process.env[settings.apiKeyEnv] ?? "").trim() : "");
+      (envVarName && isValidEnvName(envVarName)
+        ? (process.env[envVarName] ?? "").trim()
+        : "");
 
     if (!baseUrl || !model) {
       throw new Error(
         "Direct API 未配置 Base URL 或 Model，请在「Provider 设置」中配置 Paseo Provider 或 Direct API。",
       );
+    }
+
+    let parsedBaseUrl: URL;
+    try {
+      parsedBaseUrl = new URL(baseUrl);
+    } catch {
+      throw new Error("Direct API Base URL 格式无效。");
+    }
+    if (parsedBaseUrl.protocol !== "https:" && parsedBaseUrl.protocol !== "http:") {
+      throw new Error("Direct API Base URL 必须使用 http:// 或 https:// 协议。");
     }
 
     if (session.apiMessages.length === 0) {
@@ -1293,17 +1355,25 @@ export class WikiChatManager {
 
     let finalReply = "";
     for (let round = 0; round < MAX_API_TOOL_ROUNDS; round++) {
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model,
-          messages: session.apiMessages,
-          tools,
-          tool_choice: "auto",
-          temperature: 0.2,
-        }),
-      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 120_000);
+      let resp: Response;
+      try {
+        resp = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            model,
+            messages: session.apiMessages,
+            tools,
+            tool_choice: "auto",
+            temperature: 0.2,
+          }),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
       if (!resp.ok) {
         const rawErr = await resp.text().catch(() => resp.statusText);
         const safeErr = redactSecrets(rawErr, apiKey ? [apiKey] : []);

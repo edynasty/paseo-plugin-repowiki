@@ -171,7 +171,12 @@ function sanitizeBranchName(name: string): string {
   const cleaned = name.trim();
   if (!cleaned || cleaned === "HEAD") return "";
   if (!/^[A-Za-z0-9._/-]+$/.test(cleaned)) return "";
-  if (cleaned.includes("..") || cleaned.startsWith("/") || cleaned.endsWith("/")) {
+  if (
+    cleaned.startsWith("-") ||
+    cleaned.includes("..") ||
+    cleaned.startsWith("/") ||
+    cleaned.endsWith("/")
+  ) {
     return "";
   }
   return cleaned;
@@ -2438,7 +2443,16 @@ export async function renderKnowledgeToStaticSite(options: {
   headSha: string;
 }): Promise<{ pages: number; entryIds: string[] }> {
   const { rootPath, outDir, ownerRepo, branch, repoName, headSha } = options;
-  const knowledgeDir = path.join(rootPath, ".rwiki", "knowledge");
+  const rwikiDir = path.join(rootPath, ".rwiki");
+  const rwikiStat = await fs.lstat(rwikiDir);
+  if (rwikiStat.isSymbolicLink() || !rwikiStat.isDirectory()) {
+    throw new Error(".rwiki is a symbolic link or not a regular directory");
+  }
+  const knowledgeDir = path.join(rwikiDir, "knowledge");
+  const knowledgeStat = await fs.lstat(knowledgeDir);
+  if (knowledgeStat.isSymbolicLink() || !knowledgeStat.isDirectory()) {
+    throw new Error(".rwiki/knowledge is a symbolic link or not a regular directory");
+  }
 
   const lsFilesRes = await runCmd("git", rootPath, ["ls-files"], 8_000);
   const knownFiles = new Set(
@@ -2465,6 +2479,10 @@ export async function renderKnowledgeToStaticSite(options: {
       if (item.isDirectory()) {
         await walk(full, prefix ? `${prefix}/${item.name}` : item.name, depth + 1);
       } else if (item.isFile() && item.name.endsWith(".md")) {
+        const st = await fs.lstat(full).catch(() => null);
+        if (!st || st.isSymbolicLink() || !st.isFile() || st.size > 4 * 1024 * 1024) {
+          continue;
+        }
         const rel = prefix ? `${prefix}/${item.name}` : item.name;
         const relId = rel.replace(/\.md$/i, "");
         const raw = await fs.readFile(full, "utf8");
@@ -2906,7 +2924,7 @@ async function publishGithubPagesNowInternal(
     const lsRemote = await runCmd(
       "git",
       rootPath,
-      ["ls-remote", "--heads", status.remoteUrl, pagesBranch],
+      ["ls-remote", "--heads", "--", status.remoteUrl, pagesBranch],
       15_000,
     );
     const remoteBranchExists = lsRemote.ok && Boolean(lsRemote.stdout.trim());
@@ -2923,6 +2941,7 @@ async function publishGithubPagesNowInternal(
           "--single-branch",
           "--branch",
           pagesBranch,
+          "--",
           status.remoteUrl,
           ".",
         ],
@@ -2950,7 +2969,7 @@ async function publishGithubPagesNowInternal(
     } else {
       await runCmd("git", repoDir, ["init"], 8_000);
       await runCmd("git", repoDir, ["checkout", "-b", pagesBranch], 8_000);
-      await runCmd("git", repoDir, ["remote", "add", "origin", status.remoteUrl], 8_000);
+      await runCmd("git", repoDir, ["remote", "add", "--", "origin", status.remoteUrl], 8_000);
     }
 
     await copyDirContents(buildDir, repoDir);
@@ -2965,8 +2984,8 @@ async function publishGithubPagesNowInternal(
       const userEmail =
         (emailRes.ok && emailRes.stdout) || "repowiki@users.noreply.github.com";
 
-      await runCmd("git", repoDir, ["config", "user.name", userName], 5_000);
-      await runCmd("git", repoDir, ["config", "user.email", userEmail], 5_000);
+      await runCmd("git", repoDir, ["config", "--", "user.name", userName], 5_000);
+      await runCmd("git", repoDir, ["config", "--", "user.email", userEmail], 5_000);
       await runCmd("git", repoDir, ["add", "-A"], 15_000);
 
       const commitMsg = `docs(pages): publish ${rendered.pages} RepoWiki pages (${headSha ? headSha.slice(0, 7) : "local"})`;
