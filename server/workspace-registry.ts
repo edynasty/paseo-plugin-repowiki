@@ -17,12 +17,14 @@ export interface GithubWikiSyncRecord {
   lastPushOk: boolean | null;
   lastPushMessage: string | null;
   lastPushPages: number | null;
+  lastAutoPushRunId: string | null;
   autoPublishPages: boolean;
   lastPagesAt: string | null;
   lastPagesOk: boolean | null;
   lastPagesUrl: string | null;
   lastPagesMessage: string | null;
   lastPagesCount: number | null;
+  lastAutoPagesRunId: string | null;
 }
 
 function emptyGithubWikiSyncRecord(): GithubWikiSyncRecord {
@@ -32,12 +34,14 @@ function emptyGithubWikiSyncRecord(): GithubWikiSyncRecord {
     lastPushOk: null,
     lastPushMessage: null,
     lastPushPages: null,
+    lastAutoPushRunId: null,
     autoPublishPages: false,
     lastPagesAt: null,
     lastPagesOk: null,
     lastPagesUrl: null,
     lastPagesMessage: null,
     lastPagesCount: null,
+    lastAutoPagesRunId: null,
   };
 }
 
@@ -518,6 +522,10 @@ function sanitizeGithubWikiSync(
         typeof v.lastPushPages === "number" && Number.isFinite(v.lastPushPages)
           ? Math.max(0, Math.round(v.lastPushPages))
           : null,
+      lastAutoPushRunId:
+        typeof v.lastAutoPushRunId === "string" && v.lastAutoPushRunId.trim()
+          ? v.lastAutoPushRunId.trim().slice(0, 128)
+          : null,
       autoPublishPages: Boolean(v.autoPublishPages),
       lastPagesAt: typeof v.lastPagesAt === "string" ? v.lastPagesAt : null,
       lastPagesOk: typeof v.lastPagesOk === "boolean" ? v.lastPagesOk : null,
@@ -530,6 +538,10 @@ function sanitizeGithubWikiSync(
       lastPagesCount:
         typeof v.lastPagesCount === "number" && Number.isFinite(v.lastPagesCount)
           ? Math.max(0, Math.round(v.lastPagesCount))
+          : null,
+      lastAutoPagesRunId:
+        typeof v.lastAutoPagesRunId === "string" && v.lastAutoPagesRunId.trim()
+          ? v.lastAutoPagesRunId.trim().slice(0, 128)
           : null,
     };
   }
@@ -674,6 +686,38 @@ export async function recordGithubPagesPublishResult(
       lastPagesUrl: result.url ? result.url.slice(0, 500) : prev.lastPagesUrl,
       lastPagesMessage: result.message.slice(0, 1000),
       lastPagesCount: result.pages,
+    };
+  });
+}
+
+export async function markGithubWikiAutoPushRun(
+  rootPath: string,
+  runId: string,
+): Promise<void> {
+  const trimmed = runId.trim().slice(0, 128);
+  if (!rootPath.trim() || !trimmed) return;
+  const canonical = await canonicalizeDir(rootPath);
+  await updateWorkspaceRegistry((data) => {
+    const prev = data.githubWikiSync[canonical] ?? emptyGithubWikiSyncRecord();
+    data.githubWikiSync[canonical] = {
+      ...prev,
+      lastAutoPushRunId: trimmed,
+    };
+  });
+}
+
+export async function markGithubPagesAutoPublishRun(
+  rootPath: string,
+  runId: string,
+): Promise<void> {
+  const trimmed = runId.trim().slice(0, 128);
+  if (!rootPath.trim() || !trimmed) return;
+  const canonical = await canonicalizeDir(rootPath);
+  await updateWorkspaceRegistry((data) => {
+    const prev = data.githubWikiSync[canonical] ?? emptyGithubWikiSyncRecord();
+    data.githubWikiSync[canonical] = {
+      ...prev,
+      lastAutoPagesRunId: trimmed,
     };
   });
 }

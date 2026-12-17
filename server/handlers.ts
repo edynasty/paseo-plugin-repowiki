@@ -52,6 +52,7 @@ import type {
   wikiVerifyRpc,
 } from "../shared/rpc";
 import { listAntigravityAccounts } from "./agy-accounts";
+import type { HookAutoSyncWatcher } from "./auto-sync-watcher";
 import {
   prepareCompositeForRun,
   removeCompositeSpace,
@@ -96,6 +97,7 @@ import {
 import {
   findCompositeByRootPath,
   getCustomGenerationPrompt,
+  getGithubWikiSyncRecord,
   getSpaceExportConfig,
   readWorkspaceRegistry,
   removeCustomProject,
@@ -273,6 +275,7 @@ async function readRunSummarySafe(
 export function createHandlers(
   settingsHandle: PluginSettings<typeof repowikiSettingsSchema>,
   jobManager: WikiJobManager,
+  autoSyncWatcher?: HookAutoSyncWatcher,
 ) {
   return {
     async projectsSummary(
@@ -1991,7 +1994,11 @@ export function createHandlers(
     async githubSyncAutoPush(
       input: RpcInput<typeof wikiGithubSyncAutoPushRpc>,
     ): Promise<RpcOutput<typeof wikiGithubSyncAutoPushRpc>> {
+      const prev = await getGithubWikiSyncRecord(input.rootPath);
       const enabled = await setGithubWikiAutoPush(input.rootPath, input.enabled);
+      if (!prev.autoPush && enabled) {
+        await autoSyncWatcher?.baselineCurrentAutoRun(input.rootPath, "wiki");
+      }
       return { ok: true, enabled };
     },
 
@@ -2014,10 +2021,14 @@ export function createHandlers(
     async githubPagesAutoPublish(
       input: RpcInput<typeof wikiGithubPagesAutoPublishRpc>,
     ): Promise<RpcOutput<typeof wikiGithubPagesAutoPublishRpc>> {
+      const prev = await getGithubWikiSyncRecord(input.rootPath);
       const enabled = await setGithubPagesAutoPublish(
         input.rootPath,
         input.enabled,
       );
+      if (!prev.autoPublishPages && enabled) {
+        await autoSyncWatcher?.baselineCurrentAutoRun(input.rootPath, "pages");
+      }
       return { ok: true, enabled };
     },
 

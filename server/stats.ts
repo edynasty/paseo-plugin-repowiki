@@ -43,12 +43,13 @@ function getRwikiStateHome(): string {
 
 export async function resolveRwikiStateDir(workRoot: string): Promise<string> {
   const home = getRwikiStateHome();
-  const candidates = new Set<string>([path.resolve(workRoot)]);
+  let canonical = path.resolve(workRoot);
   try {
-    candidates.add(await fs.realpath(workRoot));
+    canonical = await fs.realpath(workRoot);
   } catch {
     // ignore realpath error
   }
+  const candidates = new Set<string>([canonical, path.resolve(workRoot)]);
   for (const cand of candidates) {
     const hash = crypto
       .createHash("sha256")
@@ -69,16 +70,15 @@ export async function resolveRwikiStateDir(workRoot: string): Promise<string> {
       // try next candidate
     }
   }
-  const primary = path.resolve(workRoot);
   const hash = crypto
     .createHash("sha256")
-    .update(primary)
+    .update(canonical)
     .digest("hex")
     .slice(0, 12);
   return path.join(
     home,
     "worktrees",
-    `${sanitizeWorktreeSlug(path.basename(primary))}-${hash}`,
+    `${sanitizeWorktreeSlug(path.basename(canonical))}-${hash}`,
   );
 }
 

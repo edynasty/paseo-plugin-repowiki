@@ -45,6 +45,7 @@ import {
   wikiVerifyRpc,
 } from "./shared/rpc";
 import { createHandlers } from "./server/handlers";
+import { HookAutoSyncWatcher } from "./server/auto-sync-watcher";
 import { publishGithubPagesNow } from "./server/github-pages-sync";
 import { pushGithubWikiNow } from "./server/github-wiki-sync";
 import {
@@ -129,7 +130,9 @@ export default function contribute(server: PluginServerContext) {
       }
     }
   });
-  const handlers = createHandlers(settings, jobManager);
+  const autoSyncWatcher = new HookAutoSyncWatcher();
+  autoSyncWatcher.start();
+  const handlers = createHandlers(settings, jobManager, autoSyncWatcher);
   const chatManager = new WikiChatManager(async () => {
     const state = await settings.read();
     return state.status === "ready" ? state.values : getDefaultSettings();
@@ -274,6 +277,7 @@ export default function contribute(server: PluginServerContext) {
   return async () => {
     unsubscribeSettings();
     unhookAgentOpen();
+    await autoSyncWatcher.stop();
     await chatManager.shutdownAll();
     await jobManager.shutdownAll();
   };

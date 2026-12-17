@@ -32,7 +32,7 @@ RepoWiki 知识库插件将本地 `rwiki` CLI 集成到 Paseo 中，让你可以
 
 - **代码读取与模型/智能体传输：** 在守护进程宿主机上读取与管理所选项目、子仓库、Worktree 或组合工作区目录中的 `.rwiki` 文件，并调用本地 `rwiki` 可执行文件。虽然 `.rwiki` 知识库文件保存在本地，但执行「生成」「更新」或在「Wiki 编辑助手」中发送消息时，会将相关源码或文档上下文发送至你自行配置的模型 API 接口或本地编码 Agent CLI。
 - **Wiki 编辑助手工具：** 打开「Wiki 编辑助手」时，优先启动作用域隔离的 Paseo 后台会话并挂载受控工具（`repowiki_*` 读取、检索、提议修改/创建、刷新与校验）；若配置为直连 API 模式（或回退到已配置的直连 API），则会直接向你配置的 OpenAI 兼容 `base_url`（`/chat/completions`）发送对话与工具结果。默认「确认后应用」模式下仅生成可审查 Diff 卡片，点击「应用」后才原子写入 `.rwiki/knowledge/`，并支持一键撤销。
-- **统计看板与本地运行状态读取：** 「统计看板」与「触发历史」会只读扫描当前空间的 `.rwiki/knowledge/` 文档以及 `rwiki` 本地状态目录（`$RWIKI_HOME`、`$XDG_STATE_HOME/rwiki`、`~/.local/state/rwiki`，Windows 为 `%LOCALAPPDATA%\rwiki`）中的 `run.json`、`summary.json` 与 `auto.log`。
+- **统计看板与本地运行状态读取：** 「统计看板」、「触发历史」以及已开启自动推送/发布的仓库监听会只读扫描当前空间的 `.rwiki/knowledge/` 文档与 `rwiki` 本地状态目录（`$RWIKI_HOME`、`$XDG_STATE_HOME/rwiki`、`~/.local/state/rwiki`，Windows 为 `%LOCALAPPDATA%\rwiki`）中的 `run.json`、`summary.json`、`auto.json` 与 `auto.log`。
 - **全量重生成与组合配置写入：** 点击「重新生成」会清空当前语言的 `.rwiki/knowledge/` 与 `.rwiki/.txn/` 目录并重新生成文档（保留 `.rwiki/config.yaml`）。配置 `shared-parent` 组合 Wiki 时，会更新项目根目录 `.rwiki/config.yaml` 中的 `modules` 与未选同级目录 `exclude` 规则。
 - **智能体引用 Hook 与 Workspace 忽略（可随时配置）：** 当「智能体引用」开启且当前工作区未被加入忽略列表时（默认开启，可在「更多操作」或「设置 > 插件 > RepoWiki」中关闭），插件的 `agent.open.before` Hook 会在打开包含 `.rwiki/knowledge` 的工作区会话时，向 `appendSystemPrompt` 追加简短提示，引导智能体按需使用 `rwiki overview/search/read/sources`。已忽略的 Workspace 会自动跳过注入并停止后台轮询。
 - **自动更新 Git Hooks（手动开启）：** 开启或关闭「自动更新」开关时，会在所选仓库的 `.git/hooks/` 中安装或移除 `rwiki` Git Hooks，以便在 Git 提交后自动触发增量更新。
