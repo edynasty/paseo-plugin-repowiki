@@ -281,6 +281,8 @@ export function WikiReader({
   orderedEntries,
   existingEntryIds,
   isJobRunning = false,
+  activeEntryId = null,
+  queuedEntries,
   compact,
   theme,
   onSelectEntry,
@@ -290,6 +292,8 @@ export function WikiReader({
   orderedEntries: readonly WikiCatalogEntry[];
   existingEntryIds?: ReadonlySet<string>;
   isJobRunning?: boolean;
+  activeEntryId?: string | null;
+  queuedEntries?: readonly string[];
   compact: boolean;
   theme: PluginTheme;
   onSelectEntry(entryId: string): void;
@@ -297,6 +301,15 @@ export function WikiReader({
 }) {
   const { locale, tr } = useUiLocale();
   const toast = useToast();
+  const queuePositionMap = useMemo(() => {
+    const map = new Map<string, number>();
+    if (queuedEntries) {
+      queuedEntries.forEach((id, idx) => {
+        if (!map.has(id)) map.set(id, idx + 1);
+      });
+    }
+    return map;
+  }, [queuedEntries]);
   const scrollRef = useRef<NativeScrollView>(null);
   const bodyTopOffset = useRef(0);
   const headingOffsets = useRef<Record<string, number>>({});
@@ -515,42 +528,70 @@ export function WikiReader({
 
         {/* Right: Regenerate + Copy + [Preview | Source] Segmented Toggle + Right Outline Toggle */}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {onGenerateSingleEntry && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={tr(`重新生成 ${doc.title}`, `Regenerate ${doc.title}`)}
-              disabled={isJobRunning}
-              onPress={() => onGenerateSingleEntry(doc.id)}
-              style={{
-                height: 28,
-                paddingHorizontal: 8,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                opacity: isJobRunning ? 0.5 : 1,
-              }}
-            >
-              <Icon
-                name="RotateCcw"
-                size={12}
-                color={theme.colors.foregroundMuted}
-              />
-              {!compact && (
-                <Text
-                  style={{
-                    fontSize: 11,
-                    color: theme.colors.foregroundMuted,
-                  }}
-                >
-                  {tr("重新生成", "Regenerate")}
-                </Text>
-              )}
-            </Pressable>
-          )}
+          {onGenerateSingleEntry && (() => {
+            const isDocGenerating = activeEntryId === doc.id;
+            const docQueuePos = queuePositionMap.get(doc.id);
+            const isDocQueued = docQueuePos !== undefined;
+            const regenDisabled = isDocGenerating || isDocQueued;
+            return (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={tr(`重新生成 ${doc.title}`, `Regenerate ${doc.title}`)}
+                disabled={regenDisabled}
+                onPress={() => onGenerateSingleEntry(doc.id)}
+                style={{
+                  height: 28,
+                  paddingHorizontal: 8,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor:
+                    isDocGenerating || isDocQueued
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  opacity: regenDisabled ? 0.65 : 1,
+                }}
+              >
+                <Icon
+                  name={
+                    isDocGenerating
+                      ? "Loader"
+                      : isDocQueued
+                        ? "Clock"
+                        : "RotateCcw"
+                  }
+                  size={12}
+                  color={
+                    isDocGenerating || isDocQueued
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted
+                  }
+                />
+                {!compact && (
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      color:
+                        isDocGenerating || isDocQueued
+                          ? theme.colors.accent
+                          : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {isDocGenerating
+                      ? tr("生成中...", "Generating...")
+                      : isDocQueued
+                        ? tr(`排队中 #${docQueuePos}`, `Queued #${docQueuePos}`)
+                        : isJobRunning
+                          ? tr("加入队列重生成", "Queue regenerate")
+                          : tr("重新生成", "Regenerate")}
+                  </Text>
+                )}
+              </Pressable>
+            );
+          })()}
 
           <Pressable
             accessibilityRole="button"
@@ -908,20 +949,42 @@ export function WikiReader({
                         </Pressable>
                       );
                     }
+                    const isRelGenerating = activeEntryId === relId;
+                    const relQueuePos = queuePositionMap.get(relId);
+                    const isRelQueued = relQueuePos !== undefined;
                     return (
                       <Pressable
                         key={relId}
                         accessibilityRole="button"
-                        accessibilityLabel={tr(
-                          `生成缺失条目 ${relId}`,
-                          `Generate missing entry ${relId}`,
-                        )}
+                        accessibilityLabel={
+                          isRelGenerating
+                            ? tr(`条目 ${relId} 正在生成`, `Entry ${relId} is generating`)
+                            : isRelQueued
+                              ? tr(
+                                  `条目 ${relId} 排队中第 ${relQueuePos} 位`,
+                                  `Entry ${relId} queued at position ${relQueuePos}`,
+                                )
+                              : tr(
+                                  `生成缺失条目 ${relId}`,
+                                  `Generate missing entry ${relId}`,
+                                )
+                        }
                         onPress={() => {
-                          if (isJobRunning) {
+                          if (isRelGenerating) {
                             toast.show(
                               tr(
-                                `「${relId}」尚未生成，请等待当前任务完成`,
-                                `"${relId}" is not generated yet; wait for the current run to finish`,
+                                `「${relId}」正在生成中`,
+                                `"${relId}" is currently generating`,
+                              ),
+                              { variant: "info" },
+                            );
+                            return;
+                          }
+                          if (isRelQueued) {
+                            toast.show(
+                              tr(
+                                `「${relId}」已在生成队列中（第 ${relQueuePos} 位）`,
+                                `"${relId}" is already queued (#${relQueuePos})`,
                               ),
                               { variant: "info" },
                             );
@@ -947,24 +1010,51 @@ export function WikiReader({
                           paddingVertical: 3,
                           borderRadius: 6,
                           borderWidth: 1,
-                          borderStyle: "dashed",
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface0,
-                          opacity: 0.78,
+                          borderStyle:
+                            isRelGenerating || isRelQueued ? "solid" : "dashed",
+                          borderColor:
+                            isRelGenerating || isRelQueued
+                              ? theme.colors.accent
+                              : theme.colors.border,
+                          backgroundColor:
+                            isRelGenerating || isRelQueued
+                              ? theme.colors.surface1
+                              : theme.colors.surface0,
+                          opacity: isRelGenerating || isRelQueued ? 0.95 : 0.78,
                         }}
                       >
                         <Icon
-                          name="Sparkles"
+                          name={
+                            isRelGenerating
+                              ? "Loader"
+                              : isRelQueued
+                                ? "Clock"
+                                : "Sparkles"
+                          }
                           size={11}
-                          color={theme.colors.foregroundMuted}
+                          color={
+                            isRelGenerating || isRelQueued
+                              ? theme.colors.accent
+                              : theme.colors.foregroundMuted
+                          }
                         />
                         <Text
                           style={{
                             fontSize: 11.5,
-                            color: theme.colors.foregroundMuted,
+                            color:
+                              isRelGenerating || isRelQueued
+                                ? theme.colors.accent
+                                : theme.colors.foregroundMuted,
                           }}
                         >
-                          {tr(`${relId}（待生成）`, `${relId} (pending)`)}
+                          {isRelGenerating
+                            ? tr(`${relId}（生成中...）`, `${relId} (generating...)`)
+                            : isRelQueued
+                              ? tr(
+                                  `${relId}（排队中 #${relQueuePos}）`,
+                                  `${relId} (queued #${relQueuePos})`,
+                                )
+                              : tr(`${relId}（待生成）`, `${relId} (pending)`)}
                         </Text>
                       </Pressable>
                     );

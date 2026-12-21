@@ -7,6 +7,7 @@ import {
   isRwikiNoopOutput,
   parseEntryFrontmatterMeta,
   resolveRelatedEntries,
+  WikiJobManager,
 } from "./rwiki";
 
 test("buildRwikiConfigYaml writes max_tokens: -1 for paseo/agent mode when maxTokens is 0", () => {
@@ -210,4 +211,173 @@ test("resolveRelatedEntries classifies existing, planned, covered-by-scope, and 
     { id: "modules/windows", status: "planned" },
     { id: "modules/ghost", status: "unavailable" },
   ]);
+});
+
+test("WikiJobManager queues single-entry requests in FIFO order, deduplicates, and drains sequentially", async () => {
+  const started: string[] = [];
+  const resolvers = new Map<string, (code: number) => void>();
+
+  const manager = new WikiJobManager({
+    executeAction: async ({ input, onComplete }) => {
+      const only = input.only ?? "";
+      started.push(only);
+      const snapshot = {
+        jobId: `test-${only}`,
+        rootPath: input.rootPath,
+        action: input.action,
+        only,
+        status: "running" as const,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        exitCode: null,
+        summary: `Running ${only}`,
+        outputTail: "",
+      };
+      resolvers.set(only, (code: number) => {
+        onComplete({
+          ...snapshot,
+          status: code === 0 ? "succeeded" : "failed",
+          finishedAt: new Date().toISOString(),
+          exitCode: code,
+          summary: code === 0 ? `done ${only}` : `failed ${only}`,
+        });
+      });
+      return { snapshot, child: null };
+    },
+  });
+
+  const settings = getDefaultSettings();
+  const base = {
+    rootPath: "/tmp/repo",
+    jobKey: "/tmp/repo::zh-CN",
+    action: "generate" as const,
+    language: "zh-CN",
+  };
+
+  // First starts immediately
+  const first = await manager.startAction(settings, { ...base, only: "modules/cmd" });
+  assert.equal(first.status, "running");
+  assert.equal(first.only, "modules/cmd");
+  assert.equal(first.queued, undefined);
+
+  // Clicking the currently running entry reports alreadyRunning without enqueueing
+  const dupRunning = await manager.startAction(settings, { ...base, only: "modules/cmd" });
+  assert.equal(dupRunning.alreadyRunning, true);
+  assert.deepEqual(manager.getQueuedEntries(base.jobKey), []);
+
+  // Second and third enqueue in FIFO order
+  const second = await manager.startAction(settings, { ...base, only: "modules/mcphub" });
+  assert.equal(second.queued, true);
+  assert.equal(second.alreadyQueued, false);
+  assert.equal(second.queuePosition, 1);
+
+  const third = await manager.startAction(settings, { ...base, only: "modules/tools" });
+  assert.equal(third.queued, true);
+  assert.equal(third.queuePosition, 2);
+
+  // Clicking an already-queued entry deduplicates and reports its position
+  const dupQueued = await manager.startAction(settings, { ...base, only: "modules/mcphub" });
+  assert.equal(dupQueued.queued, true);
+  assert.equal(dupQueued.alreadyQueued, true);
+  assert.equal(dupQueued.queuePosition, 1);
+  assert.deepEqual(manager.getQueuedEntries(base.jobKey), [
+    "modules/mcphub",
+    "modules/tools",
+  ]);
+
+  // Finish first -> second starts automatically and lastCompletedAt updates
+  assert.equal(manager.getLastCompletedAt(base.jobKey), null);
+  resolvers.get("modules/cmd")!(0);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(started, ["modules/cmd", "modules/mcphub"]);
+  assert.ok(manager.getLastCompletedAt(base.jobKey));
+  assert.deepEqual(manager.getQueuedEntries(base.jobKey), ["modules/tools"]);
+
+  // Fail second -> third STILL drains automatically
+  resolvers.get("modules/mcphub")!(1);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(started, ["modules/cmd", "modules/mcphub", "modules/tools"]);
+  assert.deepEqual(manager.getQueuedEntries(base.jobKey), []);
+
+  // Finish third
+  resolvers.get("modules/tools")!(0);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(manager.getJob(base.jobKey)?.status, "succeeded");
+  assert.equal(manager.getJob(base.jobKey)?.only, "modules/tools");
+});
+
+test("WikiJobManager continues draining past synchronous failures and cancelJob clears pending queue", async () => {
+  const started: string[] = [];
+  const resolvers = new Map<string, (code: number) => void>();
+
+  const manager = new WikiJobManager({
+    executeAction: async ({ input, onComplete }) => {
+      const only = input.only ?? "";
+      started.push(only);
+      if (only === "modules/unplanned") {
+        return {
+          snapshot: {
+            jobId: `noop-${only}`,
+            rootPath: input.rootPath,
+            action: input.action,
+            only,
+            status: "failed" as const,
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            exitCode: 0,
+            summary: "unplanned",
+            outputTail: "unplanned",
+          },
+          child: null,
+        };
+      }
+      const snapshot = {
+        jobId: `test-${only}`,
+        rootPath: input.rootPath,
+        action: input.action,
+        only,
+        status: "running" as const,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        exitCode: null,
+        summary: `Running ${only}`,
+        outputTail: "",
+      };
+      resolvers.set(only, (code: number) => {
+        onComplete({
+          ...snapshot,
+          status: code === 0 ? "succeeded" : "failed",
+          finishedAt: new Date().toISOString(),
+          exitCode: code,
+          summary: `done ${only}`,
+        });
+      });
+      return { snapshot, child: null };
+    },
+  });
+
+  const settings = getDefaultSettings();
+  const base = {
+    rootPath: "/tmp/repo2",
+    jobKey: "/tmp/repo2::zh-CN",
+    action: "generate" as const,
+    language: "zh-CN",
+  };
+
+  await manager.startAction(settings, { ...base, only: "modules/a" });
+  await manager.startAction(settings, { ...base, only: "modules/unplanned" });
+  await manager.startAction(settings, { ...base, only: "modules/b" });
+  await manager.startAction(settings, { ...base, only: "modules/c" });
+
+  // Finish modules/a -> modules/unplanned fails synchronously -> modules/b starts immediately!
+  resolvers.get("modules/a")!(0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(started, ["modules/a", "modules/unplanned", "modules/b"]);
+  assert.deepEqual(manager.getQueuedEntries(base.jobKey), ["modules/c"]);
+
+  // Cancel while modules/b is running -> clears modules/c from queue too
+  const cancelled = await manager.cancelJob(base.jobKey);
+  assert.equal(cancelled, true);
+  assert.deepEqual(manager.getQueuedEntries(base.jobKey), []);
+  assert.equal(manager.getJob(base.jobKey)?.status, "cancelled");
 });

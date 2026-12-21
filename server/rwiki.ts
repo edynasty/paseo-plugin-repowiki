@@ -29,6 +29,36 @@ export interface ActiveJobRecord {
   redactions: string[];
   effectiveRoot?: string;
   language?: string;
+  only?: string;
+}
+
+export interface StartActionInput {
+  rootPath: string;
+  effectiveRoot?: string;
+  jobKey?: string;
+  action: WikiAction;
+  language?: string;
+  privateMode?: boolean;
+  createMissing?: boolean;
+  dryRun?: boolean;
+  only?: string;
+  replanCatalog?: boolean;
+  autoGenerate?: boolean;
+  customPrompt?: string;
+}
+
+interface QueuedActionItem {
+  settings: RepoWikiSettingsValues;
+  input: StartActionInput;
+  only: string;
+}
+
+export interface WikiJobManagerOptions {
+  executeAction?: (ctx: {
+    settings: RepoWikiSettingsValues;
+    input: StartActionInput;
+    onComplete: (finalSnapshot: WikiJobSnapshot) => void;
+  }) => Promise<{ snapshot: WikiJobSnapshot; child: ChildProcess | null }>;
 }
 
 const MAX_OUTPUT_CHARS = 24_000;
@@ -615,12 +645,20 @@ async function syncSettingsToRwikiConfigInternal(
 
 export class WikiJobManager {
   private readonly jobs = new Map<string, ActiveJobRecord>();
+  private readonly queues = new Map<string, QueuedActionItem[]>();
+  private readonly lastCompletedAt = new Map<string, string>();
+  private readonly drainingKeys = new Set<string>();
+  private readonly customExecutor?: WikiJobManagerOptions["executeAction"];
   private onJobSucceeded?: (info: {
     rootPath: string;
     effectiveRoot: string;
     action: WikiAction;
     language: string;
   }) => void | Promise<void>;
+
+  constructor(options?: WikiJobManagerOptions) {
+    this.customExecutor = options?.executeAction;
+  }
 
   setOnJobSucceeded(
     cb: (info: {
@@ -634,7 +672,18 @@ export class WikiJobManager {
   }
 
   getJob(rootPath: string): WikiJobSnapshot | null {
-    return this.jobs.get(rootPath)?.snapshot ?? null;
+    const snap = this.jobs.get(rootPath)?.snapshot ?? null;
+    if (!snap) return null;
+    const queuedEntries = this.getQueuedEntries(rootPath);
+    return queuedEntries.length > 0 ? { ...snap, queuedEntries } : snap;
+  }
+
+  getQueuedEntries(jobKey: string): string[] {
+    return (this.queues.get(jobKey) ?? []).map((item) => item.only);
+  }
+
+  getLastCompletedAt(jobKey: string): string | null {
+    return this.lastCompletedAt.get(jobKey) ?? null;
   }
 
   getActiveJobsForRoot(rootPath: string): Array<{
@@ -663,9 +712,11 @@ export class WikiJobManager {
   }
 
   async cancelJob(rootPath: string): Promise<boolean> {
+    const hadQueued = (this.queues.get(rootPath)?.length ?? 0) > 0;
+    this.queues.delete(rootPath);
     const rec = this.jobs.get(rootPath);
-    if (!rec || rec.snapshot.status !== "running" || !rec.child) {
-      return false;
+    if (!rec || rec.snapshot.status !== "running") {
+      return hadQueued;
     }
     rec.snapshot = {
       ...rec.snapshot,
@@ -675,23 +726,26 @@ export class WikiJobManager {
     };
     const child = rec.child;
     rec.child = null;
-    try {
-      child.kill("SIGINT");
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 1_200);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
+    if (child) {
+      try {
+        child.kill("SIGINT");
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1_200);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
         });
-      });
-    } catch {
-      // fall through to terminateProcess
+      } catch {
+        // fall through to terminateProcess
+      }
+      await terminateProcess(child);
     }
-    await terminateProcess(child);
     return true;
   }
 
   async shutdownAll(): Promise<void> {
+    this.queues.clear();
     const active = [...this.jobs.values()].filter(
       (r) => r.snapshot.status === "running" && r.child,
     );
@@ -705,56 +759,218 @@ export class WikiJobManager {
     );
   }
 
+  private async drainQueue(key: string): Promise<void> {
+    if (this.drainingKeys.has(key)) return;
+    this.drainingKeys.add(key);
+    try {
+      while (true) {
+        const current = this.jobs.get(key);
+        if (current && current.snapshot.status === "running") {
+          return;
+        }
+        const queue = this.queues.get(key);
+        if (!queue || queue.length === 0) {
+          this.queues.delete(key);
+          return;
+        }
+        const next = queue.shift()!;
+        if (queue.length === 0) {
+          this.queues.delete(key);
+        }
+        try {
+          const snap = await this.startAction(next.settings, next.input);
+          if (snap.status === "running") {
+            return;
+          }
+          this.lastCompletedAt.set(
+            key,
+            snap.finishedAt ?? new Date().toISOString(),
+          );
+        } catch (err) {
+          console.error(
+            `[paseo-plugin-repowiki] queued action "${next.only}" failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          this.lastCompletedAt.set(key, new Date().toISOString());
+        }
+      }
+    } finally {
+      this.drainingKeys.delete(key);
+    }
+  }
+
   async startAction(
     settings: RepoWikiSettingsValues,
-    input: {
-      rootPath: string;
-      effectiveRoot?: string;
-      jobKey?: string;
-      action: WikiAction;
-      language?: string;
-      privateMode?: boolean;
-      createMissing?: boolean;
-      dryRun?: boolean;
-      only?: string;
-      replanCatalog?: boolean;
-      autoGenerate?: boolean;
-      customPrompt?: string;
-    },
+    input: StartActionInput,
   ): Promise<WikiJobSnapshot> {
     const key = input.jobKey || input.rootPath;
     const workRoot = input.effectiveRoot || input.rootPath;
+    const trimmedOnly = input.only?.trim() || "";
     const existing = this.jobs.get(key);
     if (existing && existing.snapshot.status === "running") {
-      return existing.snapshot;
+      if (
+        trimmedOnly &&
+        !input.dryRun &&
+        (input.action === "generate" || input.action === "update")
+      ) {
+        if (existing.only === trimmedOnly) {
+          return {
+            ...existing.snapshot,
+            only: existing.only,
+            alreadyRunning: true,
+            queuedEntries: this.getQueuedEntries(key),
+          };
+        }
+        const queue = this.queues.get(key) ?? [];
+        const existingIdx = queue.findIndex((q) => q.only === trimmedOnly);
+        if (existingIdx >= 0) {
+          return {
+            ...existing.snapshot,
+            queued: true,
+            alreadyQueued: true,
+            queuePosition: existingIdx + 1,
+            queuedEntries: queue.map((q) => q.only),
+          };
+        }
+        queue.push({
+          settings,
+          input: { ...input, only: trimmedOnly },
+          only: trimmedOnly,
+        });
+        this.queues.set(key, queue);
+        return {
+          ...existing.snapshot,
+          queued: true,
+          alreadyQueued: false,
+          queuePosition: queue.length,
+          queuedEntries: queue.map((q) => q.only),
+        };
+      }
+      return {
+        ...existing.snapshot,
+        queuedEntries: this.getQueuedEntries(key),
+      };
+    }
+
+    // Synchronously reserve the running slot before any async preflight so rapid
+    // clicks enqueue cleanly instead of racing past the running check.
+    const startedAt = new Date().toISOString();
+    const jobId = `wiki-${input.action}-${Date.now()}`;
+    const record: ActiveJobRecord = {
+      snapshot: {
+        jobId,
+        rootPath: input.rootPath,
+        action: input.action,
+        only: trimmedOnly || undefined,
+        status: "running",
+        startedAt,
+        finishedAt: null,
+        exitCode: null,
+        summary: trimmedOnly
+          ? `Running rwiki ${input.action} (${trimmedOnly})...`
+          : `Running rwiki ${input.action}...`,
+        outputTail: "",
+      },
+      child: null,
+      redactions: [],
+      effectiveRoot: workRoot,
+      language: input.language || "",
+      only: trimmedOnly || undefined,
+    };
+    this.jobs.set(key, record);
+
+    const isCancelled = (): boolean => record.snapshot.status === "cancelled";
+
+    const failSync = (
+      exitCode: number,
+      summary: string,
+      outputTail: string,
+      idPrefix: string,
+    ): WikiJobSnapshot => {
+      const finishedAt = new Date().toISOString();
+      record.snapshot = {
+        ...record.snapshot,
+        jobId: `${idPrefix}-${Date.now()}`,
+        status: "failed",
+        finishedAt,
+        exitCode,
+        summary,
+        outputTail,
+      };
+      record.child = null;
+      this.lastCompletedAt.set(key, finishedAt);
+      if (!this.drainingKeys.has(key)) {
+        void this.drainQueue(key);
+      }
+      return record.snapshot;
+    };
+
+    if (this.customExecutor) {
+      const result = await this.customExecutor({
+        settings,
+        input: { ...input, only: trimmedOnly || undefined },
+        onComplete: (finalSnapshot) => {
+          record.child = null;
+          if (record.snapshot.status === "cancelled") {
+            return;
+          }
+          const finishedAt = finalSnapshot.finishedAt ?? new Date().toISOString();
+          record.snapshot = {
+            ...finalSnapshot,
+            only: finalSnapshot.only ?? (trimmedOnly || undefined),
+            finishedAt,
+          };
+          this.lastCompletedAt.set(key, finishedAt);
+          if (record.snapshot.status === "succeeded" && this.onJobSucceeded) {
+            void Promise.resolve(
+              this.onJobSucceeded({
+                rootPath: input.rootPath,
+                effectiveRoot: workRoot,
+                action: input.action,
+                language: input.language || "",
+              }),
+            ).catch(() => {});
+          }
+          void this.drainQueue(key);
+        },
+      });
+      if (isCancelled()) {
+        return record.snapshot;
+      }
+      record.snapshot = {
+        ...result.snapshot,
+        only: result.snapshot.only ?? (trimmedOnly || undefined),
+      };
+      record.child = result.child;
+      if (record.snapshot.status !== "running") {
+        this.lastCompletedAt.set(
+          key,
+          record.snapshot.finishedAt ?? new Date().toISOString(),
+        );
+        if (!this.drainingKeys.has(key)) {
+          void this.drainQueue(key);
+        }
+      }
+      return record.snapshot;
     }
 
     const bin = await resolveRwikiBinary(settings.rwikiPath);
+    if (isCancelled()) {
+      return record.snapshot;
+    }
     if (!bin.available) {
-      const failed: WikiJobSnapshot = {
-        jobId: `err-${Date.now()}`,
-        rootPath: input.rootPath,
-        action: input.action,
-        status: "failed",
-        startedAt: new Date().toISOString(),
-        finishedAt: new Date().toISOString(),
-        exitCode: 127,
-        summary: `rwiki binary not found (${bin.path})`,
-        outputTail:
-          "Install rwiki from verified GitHub Releases in Settings > Plugins > RepoWiki (or set the rwiki path manually).",
-      };
-      this.jobs.set(key, {
-        snapshot: failed,
-        child: null,
-        redactions: [],
-      });
-      return failed;
+      return failSync(
+        127,
+        `rwiki binary not found (${bin.path})`,
+        "Install rwiki from verified GitHub Releases in Settings > Plugins > RepoWiki (or set the rwiki path manually).",
+        "err",
+      );
     }
 
     // Build args & secret-safe env
     const args: string[] = ["-C", workRoot];
     const extraEnv: Record<string, string> = {};
     const redactions: string[] = [];
+    record.redactions = redactions;
     let tempPromptFile: string | null = null;
     const cleanupTempPrompt = () => {
       if (!tempPromptFile) return;
@@ -774,24 +990,11 @@ export class WikiJobManager {
       // generate or update
       if (settings.syncToRwikiConfig && settings.executorMode !== "rwiki-config") {
         const synced = await syncSettingsToRwikiConfig(settings);
+        if (isCancelled()) {
+          return record.snapshot;
+        }
         if (!synced.ok) {
-          const failed: WikiJobSnapshot = {
-            jobId: `cfg-${Date.now()}`,
-            rootPath: input.rootPath,
-            action: input.action,
-            status: "failed",
-            startedAt: new Date().toISOString(),
-            finishedAt: new Date().toISOString(),
-            exitCode: 2,
-            summary: synced.message,
-            outputTail: synced.message,
-          };
-          this.jobs.set(key, {
-            snapshot: failed,
-            child: null,
-            redactions: [],
-          });
-          return failed;
+          return failSync(2, synced.message, synced.message, "cfg");
         }
       }
 
@@ -866,7 +1069,6 @@ export class WikiJobManager {
       }
 
       let useProgressiveCatalog = true;
-      const trimmedOnly = input.only?.trim() || "";
       if (
         trimmedOnly &&
         !input.dryRun &&
@@ -875,6 +1077,9 @@ export class WikiJobManager {
         const inspection = await inspectRwikiCatalogAndPlan(bin.path, workRoot, {
           onlyId: trimmedOnly,
         });
+        if (isCancelled()) {
+          return record.snapshot;
+        }
         if (inspection.inspected) {
           const strategy = decideSingleEntryPlanStrategy({
             onlyId: trimmedOnly,
@@ -890,25 +1095,7 @@ export class WikiJobManager {
           } else if (strategy.mode === "baseline") {
             useProgressiveCatalog = false;
           } else {
-            const failed: WikiJobSnapshot = {
-              jobId: `noop-${Date.now()}`,
-              rootPath: input.rootPath,
-              action: input.action,
-              status: "failed",
-              startedAt: new Date().toISOString(),
-              finishedAt: new Date().toISOString(),
-              exitCode: 0,
-              summary: strategy.message,
-              outputTail: strategy.message,
-            };
-            this.jobs.set(key, {
-              snapshot: failed,
-              child: null,
-              redactions: [],
-              effectiveRoot: workRoot,
-              language: input.language || "",
-            });
-            return failed;
+            return failSync(0, strategy.message, strategy.message, "noop");
           }
         }
       }
@@ -983,24 +1170,12 @@ export class WikiJobManager {
       ) {
         const agent = resolveEffectiveAgentProfile(settings);
         if (!agent) {
-          const failed: WikiJobSnapshot = {
-            jobId: `cfg-${Date.now()}`,
-            rootPath: input.rootPath,
-            action: input.action,
-            status: "failed",
-            startedAt: new Date().toISOString(),
-            finishedAt: new Date().toISOString(),
-            exitCode: 2,
-            summary: `Paseo Provider "${settings.paseoProvider}" 不支持映射为 rwiki 执行器`,
-            outputTail:
-              "请在 Provider 设置中选择 codex / omp / antigravity / claude / opencode / cursor，或切换到 Direct API 模式。",
-          };
-          this.jobs.set(key, {
-            snapshot: failed,
-            child: null,
-            redactions: [],
-          });
-          return failed;
+          return failSync(
+            2,
+            `Paseo Provider "${settings.paseoProvider}" 不支持映射为 rwiki 执行器`,
+            "请在 Provider 设置中选择 codex / omp / antigravity / claude / opencode / cursor，或切换到 Direct API 模式。",
+            "cfg",
+          );
         }
 
         let agyAccountEnv: Record<string, string> = {};
@@ -1009,47 +1184,21 @@ export class WikiJobManager {
             agyAccountEnv = await resolveAntigravityAccountEnv(settings.agyAccount);
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            const failed: WikiJobSnapshot = {
-              jobId: `cfg-${Date.now()}`,
-              rootPath: input.rootPath,
-              action: input.action,
-              status: "failed",
-              startedAt: new Date().toISOString(),
-              finishedAt: new Date().toISOString(),
-              exitCode: 2,
-              summary: msg,
-              outputTail: msg,
-            };
-            this.jobs.set(key, {
-              snapshot: failed,
-              child: null,
-              redactions: [],
-            });
-            return failed;
+            return failSync(2, msg, msg, "cfg");
+          }
+          if (isCancelled()) {
+            return record.snapshot;
           }
         }
 
         if (settings.syncToRwikiConfig) {
           if (agent.preset === "agy") {
             const syncRes = await syncSettingsToRwikiConfig(settings);
+            if (isCancelled()) {
+              return record.snapshot;
+            }
             if (!syncRes.ok) {
-              const failed: WikiJobSnapshot = {
-                jobId: `cfg-${Date.now()}`,
-                rootPath: input.rootPath,
-                action: input.action,
-                status: "failed",
-                startedAt: new Date().toISOString(),
-                finishedAt: new Date().toISOString(),
-                exitCode: 2,
-                summary: syncRes.message,
-                outputTail: syncRes.message,
-              };
-              this.jobs.set(key, {
-                snapshot: failed,
-                child: null,
-                redactions: [],
-              });
-              return failed;
+              return failSync(2, syncRes.message, syncRes.message, "cfg");
             }
           }
           args.push("--executor", profileName);
@@ -1080,25 +1229,10 @@ export class WikiJobManager {
       }
     }
 
-    const jobId = `wiki-${input.action}-${Date.now()}`;
-    const record: ActiveJobRecord = {
-      snapshot: {
-        jobId,
-        rootPath: input.rootPath,
-        action: input.action,
-        status: "running",
-        startedAt: new Date().toISOString(),
-        finishedAt: null,
-        exitCode: null,
-        summary: `Running rwiki ${input.action}...`,
-        outputTail: "",
-      },
-      child: null,
-      redactions,
-      effectiveRoot: workRoot,
-      language: input.language || "",
-    };
-    this.jobs.set(key, record);
+    if (isCancelled()) {
+      cleanupTempPrompt();
+      return record.snapshot;
+    }
 
     const child = (() => {
       try {
@@ -1109,6 +1243,8 @@ export class WikiJobManager {
         });
       } catch (err) {
         cleanupTempPrompt();
+        const msg = err instanceof Error ? err.message : String(err);
+        failSync(1, msg, msg, "err");
         throw err;
       }
     })();
@@ -1133,16 +1269,22 @@ export class WikiJobManager {
       cleanupTempPrompt();
       const safeMsg = redactSecrets(err.message, record.redactions);
       appendOutput(`\n[process error] ${safeMsg}\n`);
-      if (record.snapshot.status === "running") {
+      const wasRunning = record.snapshot.status === "running";
+      if (wasRunning) {
+        const finishedAt = new Date().toISOString();
         record.snapshot = {
           ...record.snapshot,
           status: "failed",
-          finishedAt: new Date().toISOString(),
+          finishedAt,
           exitCode: 1,
           summary: safeMsg,
         };
+        this.lastCompletedAt.set(key, finishedAt);
       }
       record.child = null;
+      if (wasRunning) {
+        void this.drainQueue(key);
+      }
     });
 
     child.on("close", (code) => {
@@ -1152,16 +1294,17 @@ export class WikiJobManager {
         return;
       }
       const exitCode = code ?? 1;
-      const onlyTarget = input.only?.trim() || "";
+      const onlyTarget = trimmedOnly;
       const isSingleEntryNoop =
         exitCode === 0 &&
         Boolean(onlyTarget) &&
         isRwikiNoopOutput(record.snapshot.outputTail);
       const ok = exitCode === 0 && !isSingleEntryNoop;
+      const finishedAt = new Date().toISOString();
       record.snapshot = {
         ...record.snapshot,
         status: ok ? "succeeded" : "failed",
-        finishedAt: new Date().toISOString(),
+        finishedAt,
         exitCode,
         summary: isSingleEntryNoop
           ? `条目「${onlyTarget}」未匹配到待执行任务（可能已被其他章节覆盖或已是最新）`
@@ -1169,6 +1312,7 @@ export class WikiJobManager {
             ? `rwiki ${input.action} completed`
             : summarizeRwikiFailure(record.snapshot.outputTail, input.action, exitCode),
       };
+      this.lastCompletedAt.set(key, finishedAt);
       if (ok && this.onJobSucceeded) {
         void Promise.resolve(
           this.onJobSucceeded({
@@ -1183,6 +1327,7 @@ export class WikiJobManager {
           );
         });
       }
+      void this.drainQueue(key);
     });
 
     // For fast commands (init, verify), await completion up to 15s for instant UI feedback.

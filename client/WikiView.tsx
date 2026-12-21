@@ -767,23 +767,56 @@ export function WikiView({
     refetchInterval: (query) => {
       const status = query.state.data?.job?.status;
       const progress = query.state.data?.progress;
+      const hasQueue = (query.state.data?.queuedEntries?.length ?? 0) > 0;
       if (progress?.active && progress.stage === "catalog_planning") {
         return 1_000;
       }
-      return status === "running" || progress?.active ? 1_500 : false;
+      return status === "running" || progress?.active || hasQueue ? 1_500 : false;
     },
   });
 
   const activeJob = jobQuery.data?.job ?? null;
   const progress: WikiProgressSnapshot | null =
     jobQuery.data?.progress ?? null;
+  const queuedEntries = jobQuery.data?.queuedEntries ?? [];
+  const lastCompletedAt = jobQuery.data?.lastCompletedAt ?? null;
   const isJobRunning = activeJob?.status === "running";
-  const isGenerating = isJobRunning || Boolean(progress?.active);
+  const activeOnlyEntryId = isJobRunning ? (activeJob?.only ?? null) : null;
+  const isGenerating =
+    isJobRunning || Boolean(progress?.active) || queuedEntries.length > 0;
   const isPaused =
     !isGenerating &&
     progress?.stage === "paused" &&
     progress.total > 0 &&
     progress.completed < progress.total;
+
+  // Refresh overview & active reader immediately whenever any queued item completes
+  // even if the next queued item has already transitioned activeJob back to "running".
+  const lastSeenCompletedAtRef = useRef<string | null>(null);
+  useEffect(() => {
+    lastSeenCompletedAtRef.current = null;
+  }, [selectedRoot, activeLanguage]);
+  useEffect(() => {
+    if (!lastCompletedAt) return;
+    if (
+      lastSeenCompletedAtRef.current !== null &&
+      lastSeenCompletedAtRef.current !== lastCompletedAt
+    ) {
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "overview", selectedRoot],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "read", selectedRoot],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "lobby-summaries"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "summaries"],
+      });
+    }
+    lastSeenCompletedAtRef.current = lastCompletedAt;
+  }, [lastCompletedAt, queryClient, selectedRoot]);
 
   // Stream newly completed entries into the tree & reader immediately while generating
   const lastCompletedCountRef = useRef(0);
@@ -850,6 +883,32 @@ export function WikiView({
       void queryClient.invalidateQueries({
         queryKey: ["repowiki", "job", selectedRoot, targetLang],
       });
+      if (snapshot.alreadyRunning && vars.only) {
+        toast.show(
+          tr(
+            `「${vars.only}」正在生成中`,
+            `"${vars.only}" is currently generating`,
+          ),
+          { variant: "info" },
+        );
+        return;
+      }
+      if (snapshot.queued && vars.only) {
+        const pos = snapshot.queuePosition ?? 1;
+        toast.show(
+          snapshot.alreadyQueued
+            ? tr(
+                `「${vars.only}」已在生成队列中（第 ${pos} 位）`,
+                `"${vars.only}" is already queued (#${pos})`,
+              )
+            : tr(
+                `已将「${vars.only}」加入生成队列（排第 ${pos} 位）`,
+                `Queued "${vars.only}" (#${pos})`,
+              ),
+          { variant: "info" },
+        );
+        return;
+      }
       if (snapshot.status === "failed") {
         pendingGenerateAfterInit.current = false;
         if (snapshot.finishedAt) {
@@ -1064,25 +1123,13 @@ export function WikiView({
 
   const handleGenerateSingleEntry = useCallback(
     (entryId: string) => {
-      if (isGenerating || actionMutation.isPending) {
-        toast.show(
-          tr(
-            "当前已有生成任务在运行，请等待或先暂停",
-            "A generation task is already running. Wait or pause it first.",
-          ),
-          {
-            variant: "info",
-          },
-        );
-        return;
-      }
       actionMutation.mutate({
         action: "generate",
         language: activeLanguage,
         only: entryId,
       });
     },
-    [isGenerating, actionMutation, activeLanguage, toast],
+    [actionMutation, activeLanguage],
   );
 
   const handleOpenEntry = useCallback(
@@ -2871,13 +2918,37 @@ export function WikiView({
                 numberOfLines={1}
                 style={{ fontSize: 12, color: theme.colors.foregroundMuted }}
               >
-                {progress && progress.total > 0
+                {liveProgress && liveProgress.total > 0
                   ? tr(
-                      `${progress.completed}/${progress.total} (${progress.percent.toFixed(1)}%) · 处理中 ${progress.running}${progress.failed > 0 ? ` · 失败 ${progress.failed}` : ""}`,
-                      `${progress.completed}/${progress.total} (${progress.percent.toFixed(1)}%) · running ${progress.running}${progress.failed > 0 ? ` · failed ${progress.failed}` : ""}`,
+                      `${liveProgress.completed}/${liveProgress.total} (${liveProgress.percent.toFixed(1)}%) · 处理中 ${liveProgress.running}${liveProgress.failed > 0 ? ` · 失败 ${liveProgress.failed}` : ""}`,
+                      `${liveProgress.completed}/${liveProgress.total} (${liveProgress.percent.toFixed(1)}%) · running ${liveProgress.running}${liveProgress.failed > 0 ? ` · failed ${liveProgress.failed}` : ""}`,
                     )
                   : stageSubtitle}
               </Text>
+              {queuedEntries.length > 0 && (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 2,
+                    borderRadius: 5,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color: theme.colors.accent,
+                    }}
+                  >
+                    {tr(
+                      `队列待生成 ${queuedEntries.length} 项：${queuedEntries.slice(0, 3).join("、")}${queuedEntries.length > 3 ? " 等" : ""}`,
+                      `Queued ${queuedEntries.length}: ${queuedEntries.slice(0, 3).join(", ")}${queuedEntries.length > 3 ? "…" : ""}`,
+                    )}
+                  </Text>
+                </View>
+              )}
               {cacheHitText && (
                 <View
                   style={{
@@ -6305,6 +6376,8 @@ export function WikiView({
                   orderedEntries={orderedEntries}
                   existingEntryIds={existingEntryIds}
                   isJobRunning={isGenerating}
+                  activeEntryId={activeOnlyEntryId}
+                  queuedEntries={queuedEntries}
                   compact={compact}
                   theme={theme}
                   onSelectEntry={(id) => handleOpenEntry(id)}

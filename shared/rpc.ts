@@ -215,12 +215,18 @@ export const wikiJobSnapshotSchema = z.object({
   jobId: z.string(),
   rootPath: z.string(),
   action: wikiActionSchema,
+  only: z.string().optional(),
   status: z.enum(["idle", "running", "succeeded", "failed", "cancelled"]),
   startedAt: z.string(),
   finishedAt: z.string().nullable(),
   exitCode: z.number().int().nullable(),
   summary: z.string(),
   outputTail: z.string(),
+  queued: z.boolean().optional(),
+  alreadyQueued: z.boolean().optional(),
+  alreadyRunning: z.boolean().optional(),
+  queuePosition: z.number().int().optional(),
+  queuedEntries: z.array(z.string()).optional(),
 });
 
 export type WikiJobSnapshot = z.infer<typeof wikiJobSnapshotSchema>;
@@ -327,6 +333,8 @@ export const wikiJobStatusRpc = defineRpc({
     progress: wikiProgressSnapshotSchema.nullable(),
     catalogOrder: z.record(z.string(), z.number().int()).optional(),
     latestRunLogs: z.array(z.string()),
+    queuedEntries: z.array(z.string()).optional(),
+    lastCompletedAt: z.string().nullable().optional(),
   }),
 });
 

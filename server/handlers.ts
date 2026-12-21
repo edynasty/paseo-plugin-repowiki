@@ -1277,7 +1277,16 @@ export function createHandlers(
         }
       }
 
-      return { job, progress, catalogOrder, latestRunLogs };
+      const queuedEntries = jobManager.getQueuedEntries(jobKey);
+      const lastCompletedAt = jobManager.getLastCompletedAt(jobKey);
+      return {
+        job,
+        progress,
+        catalogOrder,
+        latestRunLogs,
+        queuedEntries,
+        lastCompletedAt,
+      };
     },
 
     async cancelJob(
