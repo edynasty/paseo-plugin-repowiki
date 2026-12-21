@@ -848,6 +848,7 @@ export function WikiView({
       createMissing?: boolean;
       only?: string;
       replanCatalog?: boolean;
+      evolveCatalog?: boolean;
       autoGenerate?: boolean;
       customPrompt?: string;
     }) =>
@@ -858,6 +859,7 @@ export function WikiView({
         createMissing: payload.createMissing,
         only: payload.only,
         replanCatalog: payload.replanCatalog,
+        evolveCatalog: payload.evolveCatalog,
         autoGenerate: payload.autoGenerate,
         customPrompt: payload.customPrompt,
       }),
@@ -936,15 +938,20 @@ export function WikiView({
               `已启动生成条目「${vars.only}」`,
               `Started generating entry "${vars.only}"`,
             )
-          : vars.replanCatalog
+          : vars.evolveCatalog
             ? tr(
-                `已清空旧文档并重新生成 (${targetLang})`,
-                `Cleared previous docs and regenerating (${targetLang})`,
+                `已启动增量目录演进与更新（保留未变动页面，${targetLang}）`,
+                `Started incremental catalog evolution & update (keeping untouched pages, ${targetLang})`,
               )
-            : tr(
-                `已启动 rwiki ${snapshot.action} (${targetLang})`,
-                `Started rwiki ${snapshot.action} (${targetLang})`,
-              ),
+            : vars.replanCatalog
+              ? tr(
+                  `已清空旧文档并重新生成 (${targetLang})`,
+                  `Cleared previous docs and regenerating (${targetLang})`,
+                )
+              : tr(
+                  `已启动 rwiki ${snapshot.action} (${targetLang})`,
+                  `Started rwiki ${snapshot.action} (${targetLang})`,
+                ),
         {
           variant: "info",
         },
@@ -1966,6 +1973,65 @@ export function WikiView({
               );
             })}
           </View>
+
+          {initialized && hasEntries && !rwikiMissing && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={tr(
+                `增量调整 ${activeLanguageLabel} Wiki 目录并更新`,
+                `Incrementally evolve ${activeLanguageLabel} Wiki catalog & update`,
+              )}
+              disabled={isGenerating || actionMutation.isPending}
+              onPress={() =>
+                actionMutation.mutate({
+                  action: "update",
+                  language: activeLanguage,
+                  createMissing: true,
+                  evolveCatalog: true,
+                  customPrompt: effectiveCustomPrompt,
+                })
+              }
+              style={{
+                height: 30,
+                paddingHorizontal: compact ? 8 : 9,
+                borderRadius: 7,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 5,
+                backgroundColor: theme.colors.surface1,
+                borderWidth: 1,
+                borderColor:
+                  (overview?.catalogDrift?.uncoveredModules.length ?? 0) > 0 ||
+                  (overview?.catalogDrift?.obsoleteNodes.length ?? 0) > 0
+                    ? theme.colors.statusWarning
+                    : theme.colors.border,
+                opacity: isGenerating || actionMutation.isPending ? 0.45 : 1,
+              }}
+            >
+              <Icon
+                name="GitBranch"
+                size={12}
+                color={
+                  (overview?.catalogDrift?.uncoveredModules.length ?? 0) > 0 ||
+                  (overview?.catalogDrift?.obsoleteNodes.length ?? 0) > 0
+                    ? theme.colors.statusWarning
+                    : theme.colors.foregroundMuted
+                }
+              />
+              {!compact && (
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "500",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  {tr("演进目录", "Evolve Catalog")}
+                </Text>
+              )}
+            </Pressable>
+          )}
 
           {initialized && !rwikiMissing && (
             <Pressable
@@ -3055,6 +3121,125 @@ export function WikiView({
           </View>
         </View>
       )}
+
+      {!isGenerating &&
+        !bannerError &&
+        hasEntries &&
+        overview?.catalogDrift &&
+        (overview.catalogDrift.uncoveredModules.length > 0 ||
+          overview.catalogDrift.obsoleteNodes.length > 0) && (() => {
+          const drift = overview.catalogDrift;
+          const uncoveredCount = drift.uncoveredModules.length;
+          const obsoleteCount = drift.obsoleteNodes.length;
+          const previewDirs = drift.uncoveredModules
+            .slice(0, 3)
+            .map((m) => m.dir || m.id)
+            .join("、");
+          const summaryParts: string[] = [];
+          if (uncoveredCount > 0) {
+            summaryParts.push(
+              tr(
+                `${uncoveredCount} 个新增/未覆盖模块（${previewDirs}${uncoveredCount > 3 ? " 等" : ""}）`,
+                `${uncoveredCount} uncovered module(s) (${previewDirs}${uncoveredCount > 3 ? ", ..." : ""})`,
+              ),
+            );
+          }
+          if (obsoleteCount > 0) {
+            summaryParts.push(
+              tr(
+                `${obsoleteCount} 个失效章节`,
+                `${obsoleteCount} obsolete chapter(s)`,
+              ),
+            );
+          }
+          return (
+            <View
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderBottomWidth: 1,
+                borderBottomColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  flex: 1,
+                  minWidth: 200,
+                }}
+              >
+                <Icon
+                  name="GitBranch"
+                  size={13}
+                  color={theme.colors.statusWarning}
+                />
+                <Text
+                  numberOfLines={2}
+                  style={{
+                    fontSize: 12,
+                    color: theme.colors.foreground,
+                    flex: 1,
+                  }}
+                >
+                  {tr(
+                    `目录结构有变化：检测到 ${summaryParts.join("、")}。增量演进会自动挂载新章节并保留未改动文档。`,
+                    `Structure changed: ${summaryParts.join(", ")}. Incremental evolution mounts new chapters while preserving untouched docs.`,
+                  )}
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={tr(
+                  "增量调整目录并更新",
+                  "Evolve catalog & update",
+                )}
+                disabled={actionMutation.isPending}
+                onPress={() =>
+                  actionMutation.mutate({
+                    action: "update",
+                    language: activeLanguage,
+                    createMissing: true,
+                    evolveCatalog: true,
+                    customPrompt: effectiveCustomPrompt,
+                  })
+                }
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.accent,
+                  opacity: actionMutation.isPending ? 0.6 : 1,
+                }}
+              >
+                <Icon
+                  name="Sparkles"
+                  size={12}
+                  color={theme.colors.accentForeground}
+                />
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  {tr("增量调整目录并更新", "Evolve Catalog & Update")}
+                </Text>
+              </Pressable>
+            </View>
+          );
+        })()}
 
       {!isGenerating && bannerError && (
         <View

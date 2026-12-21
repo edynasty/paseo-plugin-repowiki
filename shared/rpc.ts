@@ -16,6 +16,22 @@ export const wikiPlanCountsSchema = z.object({
   drifted: z.number().int(),
 });
 
+export const wikiCatalogDriftModuleSchema = z.object({
+  id: z.string(),
+  dir: z.string(),
+  files: z.number().int(),
+});
+
+export const wikiCatalogDriftSchema = z.object({
+  uncoveredModules: z.array(wikiCatalogDriftModuleSchema),
+  obsoleteNodes: z.array(z.string()),
+  uncoveredFiles: z.number().int(),
+  totalCodeFiles: z.number().int(),
+  uncoveredPercent: z.number().int(),
+});
+
+export type WikiCatalogDrift = z.infer<typeof wikiCatalogDriftSchema>;
+
 export const projectWikiSummarySchema = z.object({
   rootPath: z.string(),
   exists: z.boolean(),
@@ -92,6 +108,8 @@ export const wikiOverviewRpc = defineRpc({
     initialized: z.boolean(),
     counts: wikiCountsSchema,
     plan: wikiPlanCountsSchema.nullable(),
+    hasProgressiveCatalog: z.boolean().optional(),
+    catalogDrift: wikiCatalogDriftSchema.nullable().optional(),
     intro: z.array(wikiCatalogEntrySchema),
     catalog: z.array(wikiCatalogGroupSchema),
     runs: z.array(wikiRunSummarySchema),
@@ -242,6 +260,7 @@ export const wikiRunActionRpc = defineRpc({
     dryRun: z.boolean().optional(),
     only: z.string().optional(),
     replanCatalog: z.boolean().optional(),
+    evolveCatalog: z.boolean().optional(),
     autoGenerate: z.boolean().optional(),
     customPrompt: z.string().max(16_384).optional(),
   }),

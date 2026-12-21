@@ -627,7 +627,7 @@ export function createHandlers(
       }
 
       const effectiveRoot = target.effectiveRoot;
-      const [hooksRes, customPrompt, overviewRes, runsRes, updatedAt] =
+      const [hooksRes, customPrompt, overviewRes, runsRes, planRes, updatedAt] =
         await Promise.all([
           hooksPromise,
           customPromptPromise,
@@ -639,6 +639,10 @@ export function createHandlers(
             timeoutMs: 8_000,
             allowNonZero: true,
           }),
+          execRwiki(bin.path, ["-C", effectiveRoot, "--json", "plan"], {
+            timeoutMs: 6_000,
+            allowNonZero: true,
+          }).catch(() => null),
           getLatestWikiUpdatedAt(effectiveRoot),
         ]);
 
@@ -707,6 +711,56 @@ export function createHandlers(
         }>;
       }>(runsRes.stdout);
 
+      const planJson =
+        planRes && planRes.exitCode === 0 && planRes.stdout.trim()
+          ? parseJsonSafe<{
+              tasks?: Array<{ action?: string }>;
+              has_progressive_catalog?: boolean;
+              catalog_drift?: {
+                uncovered_modules?: Array<{
+                  id?: string;
+                  dir?: string;
+                  files?: number;
+                }>;
+                obsolete_nodes?: string[];
+                uncovered_files?: number;
+                total_code_files?: number;
+                uncovered_percent?: number;
+              };
+            }>(planRes.stdout)
+          : null;
+
+      let planCounts: RpcOutput<typeof wikiOverviewRpc>["plan"] = null;
+      if (planJson?.tasks) {
+        let missing = 0;
+        let stale = 0;
+        let drifted = 0;
+        for (const t of planJson.tasks) {
+          if (t.action === "create") missing++;
+          else if (t.action === "refresh") stale++;
+          else if (t.action === "extend") drifted++;
+        }
+        planCounts = { missing, stale, drifted };
+      }
+
+      const rawDrift = planJson?.catalog_drift;
+      const catalogDrift = rawDrift
+        ? {
+            uncoveredModules: (rawDrift.uncovered_modules ?? [])
+              .filter((m) => Boolean(m.id))
+              .map((m) => ({
+                id: String(m.id),
+                dir: String(m.dir ?? ""),
+                files: Number(m.files ?? 0),
+              })),
+            obsoleteNodes: (rawDrift.obsolete_nodes ?? []).filter(Boolean),
+            uncoveredFiles: Number(rawDrift.uncovered_files ?? 0),
+            totalCodeFiles: Number(rawDrift.total_code_files ?? 0),
+            uncoveredPercent: Number(rawDrift.uncovered_percent ?? 0),
+          }
+        : null;
+      const hasProgressiveCatalog = Boolean(planJson?.has_progressive_catalog);
+
       const proj = overviewJson?.project;
       const initialized = Boolean(
         proj?.initialized ?? (await pathExists(path.join(effectiveRoot, ".rwiki", "config.yaml"))),
@@ -767,7 +821,9 @@ export function createHandlers(
         isSecondaryLanguage: target.isSecondary,
         initialized,
         counts: normalizeCounts(overviewJson?.knowledge),
-        plan: null,
+        plan: planCounts,
+        hasProgressiveCatalog,
+        catalogDrift,
         intro,
         catalog,
         runs,
@@ -895,6 +951,9 @@ export function createHandlers(
                 .filter((t) => t.action === "create")
                 .map((t) => t.id),
             );
+            const hasProgressiveCatalog =
+              Boolean(inspection.catalogOrder) &&
+              Object.keys(inspection.catalogOrder!).length > 0;
             const needsScopeScan = relatedIds.some(
               (relId, idx) =>
                 !existenceFlags[idx] &&
@@ -905,7 +964,7 @@ export function createHandlers(
                     relId,
                   )
                 ) &&
-                !createTaskIds.has(relId),
+                (hasProgressiveCatalog || !createTaskIds.has(relId)),
             );
             const existingEntries = needsScopeScan
               ? await scanKnowledgeEntryMeta(target.effectiveRoot)

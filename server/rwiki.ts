@@ -43,6 +43,7 @@ export interface StartActionInput {
   dryRun?: boolean;
   only?: string;
   replanCatalog?: boolean;
+  evolveCatalog?: boolean;
   autoGenerate?: boolean;
   customPrompt?: string;
 }
@@ -1081,6 +1082,23 @@ export class WikiJobManager {
           return record.snapshot;
         }
         if (inspection.inspected) {
+          const hasProgressiveCatalog =
+            Boolean(inspection.catalogOrder) &&
+            Object.keys(inspection.catalogOrder!).length > 0;
+          const inCatalog = Boolean(
+            inspection.catalogOrder &&
+              Object.prototype.hasOwnProperty.call(
+                inspection.catalogOrder,
+                trimmedOnly,
+              ),
+          );
+          const existingEntries =
+            hasProgressiveCatalog && !inCatalog
+              ? await scanKnowledgeEntryMeta(workRoot)
+              : undefined;
+          if (isCancelled()) {
+            return record.snapshot;
+          }
           const strategy = decideSingleEntryPlanStrategy({
             onlyId: trimmedOnly,
             action: input.action,
@@ -1088,6 +1106,7 @@ export class WikiJobManager {
             catalogOrder: inspection.catalogOrder,
             planTasks: inspection.planTasks,
             planModules: inspection.planModules,
+            existingEntries,
             existsOnDisk: inspection.existsOnDisk,
           });
           if (strategy.mode === "progressive") {
@@ -1106,6 +1125,9 @@ export class WikiJobManager {
       }
       if (input.replanCatalog) {
         args.push("--replan-catalog");
+      }
+      if (input.evolveCatalog) {
+        args.push("--evolve-catalog");
       }
       if (input.action === "update" && input.createMissing) {
         args.push("--create");
@@ -1454,15 +1476,46 @@ export function decideSingleEntryPlanStrategy(input: {
   catalogOrder: Record<string, number> | null;
   planTasks: PlanTaskBrief[];
   planModules: PlanModuleBrief[];
+  existingEntries?: EntryFrontmatterMeta[];
   existsOnDisk: boolean;
 }): SingleEntryPlanStrategy {
-  const { onlyId, action, createMissing, catalogOrder, planTasks, planModules, existsOnDisk } =
-    input;
+  const {
+    onlyId,
+    action,
+    createMissing,
+    catalogOrder,
+    planTasks,
+    planModules,
+    existingEntries,
+    existsOnDisk,
+  } = input;
+  const hasProgressiveCatalog =
+    Boolean(catalogOrder) && Object.keys(catalogOrder!).length > 0;
   if (
     catalogOrder &&
     Object.prototype.hasOwnProperty.call(catalogOrder, onlyId)
   ) {
     return { mode: "progressive" };
+  }
+
+  // In a progressive-catalog project, never downgrade to raw baseline
+  // `modules/*` generation: if an existing semantic chapter already covers this
+  // module's directory, block duplicate generation; if genuinely uncovered,
+  // keep progressive mode so rwiki mounts it semantically into catalog.json.
+  if (hasProgressiveCatalog && existingEntries && existingEntries.length > 0) {
+    const cover = findCoveringEntryForId(
+      onlyId,
+      "",
+      existingEntries,
+      planModules,
+    );
+    if (cover) {
+      return {
+        mode: "unplanned",
+        reason: "already_covered",
+        message: `条目「${onlyId}」已由现有章节「${cover.title || cover.id}」覆盖，无需重复生成`,
+      };
+    }
   }
 
   const matchingTask = planTasks.find((t) => {
@@ -1472,6 +1525,9 @@ export function decideSingleEntryPlanStrategy(input: {
     return Boolean(createMissing && t.action === "create");
   });
   if (matchingTask) {
+    if (hasProgressiveCatalog && onlyId.startsWith("modules/")) {
+      return { mode: "progressive" };
+    }
     return { mode: "baseline" };
   }
 
@@ -1610,6 +1666,42 @@ function scoreEntryCoveringDir(
   return best;
 }
 
+function findCoveringEntryForId(
+  relId: string,
+  currentEntryId: string,
+  existingEntries: EntryFrontmatterMeta[],
+  planModules: PlanModuleBrief[],
+): EntryFrontmatterMeta | null {
+  const mod = planModules.find((m) => m.id === relId);
+  const candidateDir =
+    mod?.dir || (relId.startsWith("modules/") ? relId.slice("modules/".length) : "");
+  if (!candidateDir) return null;
+
+  const coverCandidates = existingEntries.filter(
+    (e) =>
+      e.id !== currentEntryId &&
+      e.kind !== "overview" &&
+      e.kind !== "architecture" &&
+      e.scope.length > 0,
+  );
+  let bestEntry: EntryFrontmatterMeta | null = null;
+  let bestScore = 0;
+  for (const candidate of coverCandidates) {
+    const score = scoreEntryCoveringDir(candidate, candidateDir);
+    if (
+      score > bestScore ||
+      (score > 0 &&
+        score === bestScore &&
+        bestEntry &&
+        candidate.id < bestEntry.id)
+    ) {
+      bestScore = score;
+      bestEntry = candidate;
+    }
+  }
+  return bestEntry;
+}
+
 export function resolveRelatedEntries(input: {
   currentEntryId: string;
   relatedIds: string[];
@@ -1634,60 +1726,56 @@ export function resolveRelatedEntries(input: {
   const createTaskIds = new Set<string>(
     planTasks.filter((t) => t.action === "create").map((t) => t.id),
   );
-  const moduleDirById = new Map<string, string>();
-  for (const m of planModules) {
-    if (m.id && m.dir) {
-      moduleDirById.set(m.id, m.dir);
-    }
-  }
-  const coverCandidates = existingEntries.filter(
-    (e) =>
-      e.id !== currentEntryId &&
-      e.kind !== "overview" &&
-      e.kind !== "architecture" &&
-      e.scope.length > 0,
-  );
+  const hasProgressiveCatalog =
+    Boolean(catalogOrder) && Object.keys(catalogOrder!).length > 0;
 
   return relatedIds.map((relId): WikiRelatedEntry => {
     if (existingById.has(relId)) {
       return { id: relId, status: "existing" };
     }
     if (
-      (catalogOrder &&
-        Object.prototype.hasOwnProperty.call(catalogOrder, relId)) ||
-      createTaskIds.has(relId)
+      catalogOrder &&
+      Object.prototype.hasOwnProperty.call(catalogOrder, relId)
     ) {
       return { id: relId, status: "planned" };
     }
 
-    const candidateDir =
-      moduleDirById.get(relId) ??
-      (relId.startsWith("modules/") ? relId.slice("modules/".length) : "");
-
-    if (candidateDir) {
-      let bestEntry: EntryFrontmatterMeta | null = null;
-      let bestScore = 0;
-      for (const candidate of coverCandidates) {
-        const score = scoreEntryCoveringDir(candidate, candidateDir);
-        if (
-          score > bestScore ||
-          (score > 0 &&
-            score === bestScore &&
-            bestEntry &&
-            candidate.id < bestEntry.id)
-        ) {
-          bestScore = score;
-          bestEntry = candidate;
-        }
-      }
-      if (bestEntry) {
+    // In progressive-catalog projects, prefer jumping to an existing semantic
+    // chapter that already covers the directory before offering generation.
+    if (hasProgressiveCatalog) {
+      const coveredBy = findCoveringEntryForId(
+        relId,
+        currentEntryId,
+        existingEntries,
+        planModules,
+      );
+      if (coveredBy) {
         return {
           id: relId,
           status: "covered",
-          targetEntryId: bestEntry.id,
-          targetTitle: bestEntry.title || bestEntry.id,
+          targetEntryId: coveredBy.id,
+          targetTitle: coveredBy.title || coveredBy.id,
         };
       }
+    }
+
+    if (createTaskIds.has(relId)) {
+      return { id: relId, status: "planned" };
+    }
+
+    const coveredBy = findCoveringEntryForId(
+      relId,
+      currentEntryId,
+      existingEntries,
+      planModules,
+    );
+    if (coveredBy) {
+      return {
+        id: relId,
+        status: "covered",
+        targetEntryId: coveredBy.id,
+        targetTitle: coveredBy.title || coveredBy.id,
+      };
     }
 
     return { id: relId, status: "unavailable" };

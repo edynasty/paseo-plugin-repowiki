@@ -69,16 +69,52 @@ test("decideSingleEntryPlanStrategy uses progressive mode when onlyId is in cata
   assert.equal(res.mode, "progressive");
 });
 
-test("decideSingleEntryPlanStrategy falls back to baseline mode when onlyId is in baseline plan but absent from progressive catalog", () => {
+test("decideSingleEntryPlanStrategy keeps progressive mode for uncovered baseline module when progressive catalog exists", () => {
+  const res = decideSingleEntryPlanStrategy({
+    onlyId: "modules/windows",
+    action: "generate",
+    catalogOrder: { overview: 1, architecture: 2, "daemon-mcp-core": 3 },
+    planTasks: [{ id: "modules/windows", action: "create" }],
+    planModules: [{ id: "modules/windows", dir: "desktop/windows" }],
+    existsOnDisk: false,
+  });
+  assert.equal(res.mode, "progressive");
+});
+
+test("decideSingleEntryPlanStrategy uses baseline mode only when no progressive catalog exists", () => {
   const res = decideSingleEntryPlanStrategy({
     onlyId: "modules/daemon",
     action: "generate",
-    catalogOrder: { overview: 1, architecture: 2, "daemon-mcp-core": 3 },
+    catalogOrder: null,
     planTasks: [{ id: "modules/daemon", action: "create" }],
     planModules: [{ id: "modules/daemon", dir: "daemon" }],
     existsOnDisk: false,
   });
   assert.equal(res.mode, "baseline");
+});
+
+test("decideSingleEntryPlanStrategy blocks covered module even if planTasks still lists it in a progressive catalog", () => {
+  const res = decideSingleEntryPlanStrategy({
+    onlyId: "modules/cmd",
+    action: "generate",
+    catalogOrder: { overview: 1, "daemon-mcp-core/daemon-cli": 2 },
+    planTasks: [{ id: "modules/cmd", action: "create" }],
+    planModules: [{ id: "modules/cmd", dir: "cmd" }],
+    existingEntries: [
+      {
+        id: "daemon-mcp-core/daemon-cli",
+        kind: "workflow",
+        title: "守护进程装配与 CLI",
+        scope: ["/cmd/codebridged/"],
+      },
+    ],
+    existsOnDisk: false,
+  });
+  assert.equal(res.mode, "unplanned");
+  if (res.mode === "unplanned") {
+    assert.equal(res.reason, "already_covered");
+    assert.match(res.message, /守护进程装配与 CLI/);
+  }
 });
 
 test("decideSingleEntryPlanStrategy reports unplanned when modules/daemon is already covered and absent from catalog and plan", () => {
@@ -210,6 +246,43 @@ test("resolveRelatedEntries classifies existing, planned, covered-by-scope, and 
     },
     { id: "modules/windows", status: "planned" },
     { id: "modules/ghost", status: "unavailable" },
+  ]);
+});
+
+test("resolveRelatedEntries prioritizes scope coverage over baseline create tasks in progressive catalog projects", () => {
+  const resolved = resolveRelatedEntries({
+    currentEntryId: "overview",
+    relatedIds: ["modules/cmd", "modules/windows"],
+    existingEntries: [
+      {
+        id: "daemon-mcp-core/daemon-cli",
+        kind: "workflow",
+        title: "守护进程装配与 CLI",
+        scope: ["/cmd/codebridged/"],
+      },
+    ],
+    catalogOrder: {
+      overview: 1,
+      "daemon-mcp-core/daemon-cli": 2,
+    },
+    planTasks: [
+      { id: "modules/cmd", action: "create" },
+      { id: "modules/windows", action: "create" },
+    ],
+    planModules: [
+      { id: "modules/cmd", dir: "cmd" },
+      { id: "modules/windows", dir: "desktop/windows" },
+    ],
+  });
+
+  assert.deepEqual(resolved, [
+    {
+      id: "modules/cmd",
+      status: "covered",
+      targetEntryId: "daemon-mcp-core/daemon-cli",
+      targetTitle: "守护进程装配与 CLI",
+    },
+    { id: "modules/windows", status: "planned" },
   ]);
 });
 
