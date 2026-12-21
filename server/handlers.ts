@@ -631,10 +631,14 @@ export function createHandlers(
         await Promise.all([
           hooksPromise,
           customPromptPromise,
-          execRwiki(bin.path, ["-C", effectiveRoot, "--json", "overview"], {
-            timeoutMs: 10_000,
-            allowNonZero: true,
-          }),
+          execRwiki(
+            bin.path,
+            ["-C", effectiveRoot, "--json", "overview", "--budget", "-1"],
+            {
+              timeoutMs: 10_000,
+              allowNonZero: true,
+            },
+          ),
           execRwiki(bin.path, ["-C", effectiveRoot, "--json", "runs"], {
             timeoutMs: 8_000,
             allowNonZero: true,

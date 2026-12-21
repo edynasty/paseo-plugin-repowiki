@@ -799,6 +799,32 @@ export function WikiReader({
                       targetTitle: undefined,
                     }));
               if (relatedList.length === 0) return null;
+              const directRelatedIds = new Set<string>();
+              for (const item of relatedList) {
+                if (
+                  item.status === "existing" ||
+                  !existingEntryIds ||
+                  existingEntryIds.has(item.id)
+                ) {
+                  directRelatedIds.add(item.id);
+                }
+              }
+              const seenCoveredTargets = new Set<string>();
+              const visibleRelated = relatedList.filter((item) => {
+                if (item.status === "covered" && item.targetEntryId) {
+                  const targetId = item.targetEntryId;
+                  if (
+                    targetId === doc.id ||
+                    directRelatedIds.has(targetId) ||
+                    seenCoveredTargets.has(targetId)
+                  ) {
+                    return false;
+                  }
+                  seenCoveredTargets.add(targetId);
+                }
+                return true;
+              });
+              if (visibleRelated.length === 0) return null;
               return (
                 <View
                   style={{
@@ -808,7 +834,7 @@ export function WikiReader({
                     paddingTop: 4,
                   }}
                 >
-                  {relatedList.map((item) => {
+                  {visibleRelated.map((item) => {
                     const relId = item.id;
                     const existsDirectly =
                       item.status === "existing" ||
@@ -852,12 +878,7 @@ export function WikiReader({
                         </Pressable>
                       );
                     }
-                    if (
-                      item.status === "covered" &&
-                      item.targetEntryId &&
-                      (!existingEntryIds ||
-                        existingEntryIds.has(item.targetEntryId))
-                    ) {
+                    if (item.status === "covered" && item.targetEntryId) {
                       const targetId = item.targetEntryId;
                       const targetLabel = item.targetTitle || targetId;
                       return (
@@ -901,7 +922,7 @@ export function WikiReader({
                               color: theme.colors.accent,
                             }}
                           >
-                            {relId}
+                            {targetLabel}
                           </Text>
                         </Pressable>
                       );
@@ -912,14 +933,14 @@ export function WikiReader({
                           key={relId}
                           accessibilityRole="button"
                           accessibilityLabel={tr(
-                            `相关条目 ${relId} 不在当前目录计划中`,
-                            `Related entry ${relId} is not in current catalog plan`,
+                            `相关条目 ${relId} 为旧版残留引用，不在当前目录结构中`,
+                            `Related entry ${relId} is a legacy reference not in current catalog`,
                           )}
                           onPress={() => {
                             toast.show(
                               tr(
-                                `「${relId}」不在当前 Wiki 生成计划中`,
-                                `"${relId}" is not in the current Wiki generation plan`,
+                                `「${relId}」为旧版文档残留的关联引用，未纳入当前目录结构；点击右上角「重新生成」可刷新本页关联链接`,
+                                `"${relId}" is a legacy reference not in the current catalog; click "Regenerate" to refresh this page's links`,
                               ),
                               { variant: "info" },
                             );

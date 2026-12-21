@@ -1578,8 +1578,15 @@ export function parseEntryFrontmatterMeta(
   const normalized = markdown.replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n")) return null;
   const endIdx = normalized.indexOf("\n---", 4);
-  if (endIdx < 0) return null;
-  const fm = normalized.slice(4, endIdx);
+  let fm: string;
+  if (endIdx >= 0) {
+    fm = normalized.slice(4, endIdx);
+  } else {
+    // Large entries often have >4KB of `sources:` after `scope:`; allow
+    // parsing the prefix up to the last complete line before truncation.
+    const lastNl = normalized.lastIndexOf("\n");
+    fm = lastNl > 4 ? normalized.slice(4, lastNl) : normalized.slice(4);
+  }
   const lines = fm.split("\n");
 
   let id = "";
@@ -1657,6 +1664,8 @@ function scoreEntryCoveringDir(
       best = Math.max(best, 70);
     } else if (normScope.startsWith(`${normDir}/`)) {
       best = Math.max(best, 50);
+    } else if (!normDir.includes("/") && normScope.endsWith(`/${normDir}`)) {
+      best = Math.max(best, 30);
     }
   }
   if (best === 0) return 0;
@@ -1677,29 +1686,52 @@ function findCoveringEntryForId(
     mod?.dir || (relId.startsWith("modules/") ? relId.slice("modules/".length) : "");
   if (!candidateDir) return null;
 
-  const coverCandidates = existingEntries.filter(
-    (e) =>
-      e.id !== currentEntryId &&
-      e.kind !== "overview" &&
-      e.kind !== "architecture" &&
-      e.scope.length > 0,
+  const isEligibleCover = (e: EntryFrontmatterMeta) =>
+    e.id !== "overview" &&
+    e.id !== "architecture" &&
+    e.kind !== "overview" &&
+    e.scope.length > 0;
+
+  const pickBest = (
+    candidates: EntryFrontmatterMeta[],
+  ): EntryFrontmatterMeta | null => {
+    let bestEntry: EntryFrontmatterMeta | null = null;
+    let bestScore = 0;
+    for (const candidate of candidates) {
+      const score = scoreEntryCoveringDir(candidate, candidateDir);
+      if (
+        score > bestScore ||
+        (score > 0 &&
+          score === bestScore &&
+          bestEntry &&
+          candidate.id < bestEntry.id)
+      ) {
+        bestScore = score;
+        bestEntry = candidate;
+      }
+    }
+    return bestEntry;
+  };
+
+  const bestOther = pickBest(
+    existingEntries.filter(
+      (e) => e.id !== currentEntryId && isEligibleCover(e),
+    ),
   );
-  let bestEntry: EntryFrontmatterMeta | null = null;
-  let bestScore = 0;
-  for (const candidate of coverCandidates) {
-    const score = scoreEntryCoveringDir(candidate, candidateDir);
+  if (bestOther) return bestOther;
+
+  if (currentEntryId) {
+    const selfCandidate = existingEntries.find(
+      (e) => e.id === currentEntryId && isEligibleCover(e),
+    );
     if (
-      score > bestScore ||
-      (score > 0 &&
-        score === bestScore &&
-        bestEntry &&
-        candidate.id < bestEntry.id)
+      selfCandidate &&
+      scoreEntryCoveringDir(selfCandidate, candidateDir) > 0
     ) {
-      bestScore = score;
-      bestEntry = candidate;
+      return selfCandidate;
     }
   }
-  return bestEntry;
+  return null;
 }
 
 export function resolveRelatedEntries(input: {
@@ -1851,7 +1883,7 @@ export async function scanKnowledgeEntryMeta(
         try {
           const fh = await fs.open(full, "r");
           try {
-            const buf = Buffer.alloc(4096);
+            const buf = Buffer.alloc(16384);
             const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
             const head = buf.toString("utf8", 0, bytesRead);
             const meta = parseEntryFrontmatterMeta(head);

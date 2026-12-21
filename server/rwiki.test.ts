@@ -193,6 +193,141 @@ test("parseEntryFrontmatterMeta extracts id, kind, title, and block/inline scope
     title: "Host IPC 协议与跨进程契约",
     scope: ["/hostipc/", "/codebridgeipc/"],
   });
+
+  // Frontmatter longer than the read buffer (truncated inside sources: before closing ---)
+  const truncatedLongFm = [
+    "---",
+    "schema: 1",
+    "id: daemon-mcp-core/daemon-lifecycle-and-tunnel",
+    "kind: architecture",
+    "title: '守护进程装配、CLI 与隧道托管'",
+    "scope:",
+    "  - /cmd/codebridged/",
+    "  - /internal/daemon/",
+    "sources:",
+    "  - path: cmd/codebridged/main.go",
+    "    lines: 1-300",
+    "    hash: deadbeef",
+    "    anchor: 123456",
+    "  - path: internal/daemon/daem", // truncated mid-line, no closing ---
+  ].join("\n");
+  assert.deepEqual(parseEntryFrontmatterMeta(truncatedLongFm), {
+    id: "daemon-mcp-core/daemon-lifecycle-and-tunnel",
+    kind: "architecture",
+    title: "守护进程装配、CLI 与隧道托管",
+    scope: ["/cmd/codebridged/", "/internal/daemon/"],
+  });
+});
+
+test("resolveRelatedEntries matches nested kind:architecture chapters, prefers module over unrelated cmd sub-scope, and supports self-cover fallback", () => {
+  const existingEntries = [
+    {
+      id: "overview",
+      kind: "overview",
+      title: "项目总览",
+      scope: ["/cmd/", "/internal/"],
+    },
+    {
+      id: "architecture",
+      kind: "architecture",
+      title: "系统架构",
+      scope: ["/cmd/", "/internal/"],
+    },
+    {
+      id: "daemon-mcp-core",
+      kind: "module",
+      title: "守护进程与 MCP 核心引擎",
+      scope: ["/cmd/codebridged/", "/internal/daemon/"],
+    },
+    {
+      id: "daemon-mcp-core/daemon-lifecycle-and-tunnel",
+      kind: "architecture",
+      title: "守护进程装配、CLI 与隧道托管",
+      scope: ["/cmd/codebridged/", "/internal/daemon/"],
+    },
+    {
+      id: "legacy-v1-stack/doctor-diagnostics",
+      kind: "troubleshooting",
+      title: "端到端连通性与配置诊断",
+      scope: ["/cmd/doctor/", "/internal/doctor/"],
+    },
+    {
+      id: "storage/schema-design",
+      kind: "architecture",
+      title: "存储与 Schema 设计",
+      scope: ["/internal/schema/"],
+    },
+  ];
+  const catalogOrder = {
+    overview: 1,
+    architecture: 2,
+    "daemon-mcp-core": 3,
+    "daemon-mcp-core/daemon-lifecycle-and-tunnel": 4,
+    "legacy-v1-stack/doctor-diagnostics": 5,
+    "storage/schema-design": 6,
+  };
+  const planModules = [
+    { id: "modules/cmd", dir: "cmd" },
+    { id: "modules/daemon", dir: "internal/daemon" },
+  ];
+
+  // From daemon-lifecycle-and-tunnel: modules/cmd should resolve to daemon-mcp-core (not doctor-diagnostics),
+  // and modules/schema (absent from planModules) should match nested kind:architecture chapter storage/schema-design.
+  const fromChild = resolveRelatedEntries({
+    currentEntryId: "daemon-mcp-core/daemon-lifecycle-and-tunnel",
+    relatedIds: ["modules/cmd", "modules/schema"],
+    existingEntries,
+    catalogOrder,
+    planTasks: [],
+    planModules,
+  });
+  assert.deepEqual(fromChild, [
+    {
+      id: "modules/cmd",
+      status: "covered",
+      targetEntryId: "daemon-mcp-core",
+      targetTitle: "守护进程与 MCP 核心引擎",
+    },
+    {
+      id: "modules/schema",
+      status: "covered",
+      targetEntryId: "storage/schema-design",
+      targetTitle: "存储与 Schema 设计",
+    },
+  ]);
+
+  // Self-cover fallback: when only the current page covers modules/schema, classify as covered by self instead of unavailable.
+  const selfCovered = resolveRelatedEntries({
+    currentEntryId: "storage/schema-design",
+    relatedIds: ["modules/schema"],
+    existingEntries,
+    catalogOrder,
+    planTasks: [],
+    planModules,
+  });
+  assert.deepEqual(selfCovered, [
+    {
+      id: "modules/schema",
+      status: "covered",
+      targetEntryId: "storage/schema-design",
+      targetTitle: "存储与 Schema 设计",
+    },
+  ]);
+
+  // decideSingleEntryPlanStrategy should also pick daemon-mcp-core (not doctor-diagnostics) for modules/cmd.
+  const strategy = decideSingleEntryPlanStrategy({
+    onlyId: "modules/cmd",
+    action: "generate",
+    catalogOrder,
+    planTasks: [],
+    planModules,
+    existingEntries,
+    existsOnDisk: false,
+  });
+  assert.equal(strategy.mode, "unplanned");
+  if (strategy.mode === "unplanned") {
+    assert.match(strategy.message, /守护进程与 MCP 核心引擎/);
+  }
 });
 
 test("resolveRelatedEntries classifies existing, planned, covered-by-scope, and unavailable entries without self-matching overview", () => {
