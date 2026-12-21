@@ -741,25 +741,204 @@ export function WikiReader({
               </Text>
             ) : null}
 
-            {doc.related.length > 0 && (
-              <View
-                style={{
-                  flexDirection: "row",
-                  flexWrap: "wrap",
-                  gap: 6,
-                  paddingTop: 4,
-                }}
-              >
-                {doc.related.map((relId) => {
-                  const exists =
-                    !existingEntryIds || existingEntryIds.has(relId);
-                  if (exists) {
+            {(() => {
+              const relatedList =
+                doc.relatedItems && doc.relatedItems.length > 0
+                  ? doc.relatedItems
+                  : doc.related.map((id) => ({
+                      id,
+                      status: (!existingEntryIds || existingEntryIds.has(id)
+                        ? "existing"
+                        : "planned") as
+                        | "existing"
+                        | "planned"
+                        | "covered"
+                        | "unavailable",
+                      targetEntryId: undefined,
+                      targetTitle: undefined,
+                    }));
+              if (relatedList.length === 0) return null;
+              return (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    gap: 6,
+                    paddingTop: 4,
+                  }}
+                >
+                  {relatedList.map((item) => {
+                    const relId = item.id;
+                    const existsDirectly =
+                      item.status === "existing" ||
+                      !existingEntryIds ||
+                      existingEntryIds.has(relId);
+                    if (existsDirectly) {
+                      return (
+                        <Pressable
+                          key={relId}
+                          accessibilityRole="button"
+                          accessibilityLabel={tr(
+                            `打开相关条目 ${relId}`,
+                            `Open related entry ${relId}`,
+                          )}
+                          onPress={() => onSelectEntry(relId)}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 4,
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                          }}
+                        >
+                          <Icon
+                            name="ArrowUpRight"
+                            size={11}
+                            color={theme.colors.accent}
+                          />
+                          <Text
+                            style={{
+                              fontSize: 11.5,
+                              color: theme.colors.accent,
+                            }}
+                          >
+                            {relId}
+                          </Text>
+                        </Pressable>
+                      );
+                    }
+                    if (
+                      item.status === "covered" &&
+                      item.targetEntryId &&
+                      (!existingEntryIds ||
+                        existingEntryIds.has(item.targetEntryId))
+                    ) {
+                      const targetId = item.targetEntryId;
+                      const targetLabel = item.targetTitle || targetId;
+                      return (
+                        <Pressable
+                          key={relId}
+                          accessibilityRole="button"
+                          accessibilityLabel={tr(
+                            `打开涵盖 ${relId} 的章节：${targetLabel}`,
+                            `Open chapter covering ${relId}: ${targetLabel}`,
+                          )}
+                          onPress={() => {
+                            onSelectEntry(targetId);
+                            toast.show(
+                              tr(
+                                `「${relId}」已由章节「${targetLabel}」涵盖`,
+                                `"${relId}" is covered by "${targetLabel}"`,
+                              ),
+                              { variant: "info" },
+                            );
+                          }}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 4,
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                          }}
+                        >
+                          <Icon
+                            name="ArrowUpRight"
+                            size={11}
+                            color={theme.colors.accent}
+                          />
+                          <Text
+                            style={{
+                              fontSize: 11.5,
+                              color: theme.colors.accent,
+                            }}
+                          >
+                            {relId}
+                          </Text>
+                        </Pressable>
+                      );
+                    }
+                    if (item.status === "unavailable") {
+                      return (
+                        <Pressable
+                          key={relId}
+                          accessibilityRole="button"
+                          accessibilityLabel={tr(
+                            `相关条目 ${relId} 不在当前目录计划中`,
+                            `Related entry ${relId} is not in current catalog plan`,
+                          )}
+                          onPress={() => {
+                            toast.show(
+                              tr(
+                                `「${relId}」不在当前 Wiki 生成计划中`,
+                                `"${relId}" is not in the current Wiki generation plan`,
+                              ),
+                              { variant: "info" },
+                            );
+                          }}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 4,
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderStyle: "dashed",
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface0,
+                            opacity: 0.6,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11.5,
+                              color: theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {relId}
+                          </Text>
+                        </Pressable>
+                      );
+                    }
                     return (
                       <Pressable
                         key={relId}
                         accessibilityRole="button"
-                        accessibilityLabel={tr(`打开相关条目 ${relId}`, `Open related entry ${relId}`)}
-                        onPress={() => onSelectEntry(relId)}
+                        accessibilityLabel={tr(
+                          `生成缺失条目 ${relId}`,
+                          `Generate missing entry ${relId}`,
+                        )}
+                        onPress={() => {
+                          if (isJobRunning) {
+                            toast.show(
+                              tr(
+                                `「${relId}」尚未生成，请等待当前任务完成`,
+                                `"${relId}" is not generated yet; wait for the current run to finish`,
+                              ),
+                              { variant: "info" },
+                            );
+                            return;
+                          }
+                          if (onGenerateSingleEntry) {
+                            onGenerateSingleEntry(relId);
+                          } else {
+                            toast.show(
+                              tr(
+                                `「${relId}」尚未生成`,
+                                `"${relId}" is not generated yet`,
+                              ),
+                              { variant: "info" },
+                            );
+                          }
+                        }}
                         style={{
                           flexDirection: "row",
                           alignItems: "center",
@@ -768,83 +947,31 @@ export function WikiReader({
                           paddingVertical: 3,
                           borderRadius: 6,
                           borderWidth: 1,
+                          borderStyle: "dashed",
                           borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface1,
+                          backgroundColor: theme.colors.surface0,
+                          opacity: 0.78,
                         }}
                       >
                         <Icon
-                          name="ArrowUpRight"
+                          name="Sparkles"
                           size={11}
-                          color={theme.colors.accent}
+                          color={theme.colors.foregroundMuted}
                         />
                         <Text
                           style={{
                             fontSize: 11.5,
-                            color: theme.colors.accent,
+                            color: theme.colors.foregroundMuted,
                           }}
                         >
-                          {relId}
+                          {tr(`${relId}（待生成）`, `${relId} (pending)`)}
                         </Text>
                       </Pressable>
                     );
-                  }
-                  return (
-                    <Pressable
-                      key={relId}
-                      accessibilityRole="button"
-                      accessibilityLabel={tr(`生成缺失条目 ${relId}`, `Generate missing entry ${relId}`)}
-                      onPress={() => {
-                        if (isJobRunning) {
-                          toast.show(
-                            tr(
-                              `「${relId}」尚未生成，请等待当前任务完成`,
-                              `"${relId}" is not generated yet; wait for the current run to finish`,
-                            ),
-                            { variant: "info" },
-                          );
-                          return;
-                        }
-                        if (onGenerateSingleEntry) {
-                          onGenerateSingleEntry(relId);
-                        } else {
-                          toast.show(
-                            tr(`「${relId}」尚未生成`, `"${relId}" is not generated yet`),
-                            { variant: "info" },
-                          );
-                        }
-                      }}
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 4,
-                        paddingHorizontal: 8,
-                        paddingVertical: 3,
-                        borderRadius: 6,
-                        borderWidth: 1,
-                        borderStyle: "dashed",
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                        opacity: 0.78,
-                      }}
-                    >
-                      <Icon
-                        name="Sparkles"
-                        size={11}
-                        color={theme.colors.foregroundMuted}
-                      />
-                      <Text
-                        style={{
-                          fontSize: 11.5,
-                          color: theme.colors.foregroundMuted,
-                        }}
-                      >
-                        {tr(`${relId}（待生成）`, `${relId} (pending)`)}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            )}
+                  })}
+                </View>
+              );
+            })()}
           </View>
 
           {/* Collapsible L4 Source Citations Drawer (click any item to copy path:lines) */}

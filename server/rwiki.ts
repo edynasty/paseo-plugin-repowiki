@@ -14,7 +14,7 @@ import {
   repowikiSettingsSchema,
   type RepoWikiSettingsValues,
 } from "../shared/settings";
-import type { WikiAction, WikiJobSnapshot } from "../shared/rpc";
+import type { WikiAction, WikiJobSnapshot, WikiRelatedEntry } from "../shared/rpc";
 import { resolveAntigravityAccountEnv } from "./agy-accounts";
 
 export interface ResolvedBinary {
@@ -865,15 +865,58 @@ export class WikiJobManager {
         }
       }
 
-      args.push(
-        input.action,
-        "--output",
-        "plain",
-        "--overview-first",
-        "--progressive-catalog",
-        "--catalog-depth",
-        "3",
-      );
+      let useProgressiveCatalog = true;
+      const trimmedOnly = input.only?.trim() || "";
+      if (
+        trimmedOnly &&
+        !input.dryRun &&
+        (input.action === "generate" || input.action === "update")
+      ) {
+        const inspection = await inspectRwikiCatalogAndPlan(bin.path, workRoot, {
+          onlyId: trimmedOnly,
+        });
+        if (inspection.inspected) {
+          const strategy = decideSingleEntryPlanStrategy({
+            onlyId: trimmedOnly,
+            action: input.action,
+            createMissing: Boolean(input.createMissing),
+            catalogOrder: inspection.catalogOrder,
+            planTasks: inspection.planTasks,
+            planModules: inspection.planModules,
+            existsOnDisk: inspection.existsOnDisk,
+          });
+          if (strategy.mode === "progressive") {
+            useProgressiveCatalog = true;
+          } else if (strategy.mode === "baseline") {
+            useProgressiveCatalog = false;
+          } else {
+            const failed: WikiJobSnapshot = {
+              jobId: `noop-${Date.now()}`,
+              rootPath: input.rootPath,
+              action: input.action,
+              status: "failed",
+              startedAt: new Date().toISOString(),
+              finishedAt: new Date().toISOString(),
+              exitCode: 0,
+              summary: strategy.message,
+              outputTail: strategy.message,
+            };
+            this.jobs.set(key, {
+              snapshot: failed,
+              child: null,
+              redactions: [],
+              effectiveRoot: workRoot,
+              language: input.language || "",
+            });
+            return failed;
+          }
+        }
+      }
+
+      args.push(input.action, "--output", "plain", "--overview-first");
+      if (useProgressiveCatalog) {
+        args.push("--progressive-catalog", "--catalog-depth", "3");
+      }
       if (input.replanCatalog) {
         args.push("--replan-catalog");
       }
@@ -883,8 +926,8 @@ export class WikiJobManager {
       if (input.dryRun) {
         args.push("--dry-run");
       }
-      if (input.only?.trim()) {
-        args.push("--only", input.only.trim());
+      if (trimmedOnly) {
+        args.push("--only", trimmedOnly);
       }
       if (settings.concurrency > 0) {
         args.push("--concurrency", String(settings.concurrency));
@@ -1109,15 +1152,22 @@ export class WikiJobManager {
         return;
       }
       const exitCode = code ?? 1;
-      const ok = exitCode === 0;
+      const onlyTarget = input.only?.trim() || "";
+      const isSingleEntryNoop =
+        exitCode === 0 &&
+        Boolean(onlyTarget) &&
+        isRwikiNoopOutput(record.snapshot.outputTail);
+      const ok = exitCode === 0 && !isSingleEntryNoop;
       record.snapshot = {
         ...record.snapshot,
         status: ok ? "succeeded" : "failed",
         finishedAt: new Date().toISOString(),
         exitCode,
-        summary: ok
-          ? `rwiki ${input.action} completed`
-          : summarizeRwikiFailure(record.snapshot.outputTail, input.action, exitCode),
+        summary: isSingleEntryNoop
+          ? `条目「${onlyTarget}」未匹配到待执行任务（可能已被其他章节覆盖或已是最新）`
+          : ok
+            ? `rwiki ${input.action} completed`
+            : summarizeRwikiFailure(record.snapshot.outputTail, input.action, exitCode),
       };
       if (ok && this.onJobSucceeded) {
         void Promise.resolve(
@@ -1219,6 +1269,481 @@ function summarizeRwikiFailure(
   );
   const last = meaningful.pop() ?? "";
   return last || `rwiki ${action} failed (exit ${exitCode})`;
+}
+
+export interface PlanTaskBrief {
+  id: string;
+  action: string;
+}
+
+export interface PlanModuleBrief {
+  id: string;
+  dir: string;
+  scope?: string[];
+}
+
+export interface EntryFrontmatterMeta {
+  id: string;
+  kind: string;
+  title: string;
+  scope: string[];
+}
+
+export type SingleEntryPlanStrategy =
+  | { mode: "progressive" }
+  | { mode: "baseline" }
+  | {
+      mode: "unplanned";
+      reason: "already_covered" | "already_fresh" | "not_in_plan";
+      message: string;
+    };
+
+export function isRwikiNoopOutput(outputTail: string): boolean {
+  return /nothing to do:/i.test(outputTail);
+}
+
+export function decideSingleEntryPlanStrategy(input: {
+  onlyId: string;
+  action: "generate" | "update";
+  createMissing?: boolean;
+  catalogOrder: Record<string, number> | null;
+  planTasks: PlanTaskBrief[];
+  planModules: PlanModuleBrief[];
+  existsOnDisk: boolean;
+}): SingleEntryPlanStrategy {
+  const { onlyId, action, createMissing, catalogOrder, planTasks, planModules, existsOnDisk } =
+    input;
+  if (
+    catalogOrder &&
+    Object.prototype.hasOwnProperty.call(catalogOrder, onlyId)
+  ) {
+    return { mode: "progressive" };
+  }
+
+  const matchingTask = planTasks.find((t) => {
+    if (t.id !== onlyId) return false;
+    if (action === "generate") return true;
+    if (t.action === "refresh" || t.action === "extend") return true;
+    return Boolean(createMissing && t.action === "create");
+  });
+  if (matchingTask) {
+    return { mode: "baseline" };
+  }
+
+  if (existsOnDisk) {
+    return {
+      mode: "unplanned",
+      reason: "already_fresh",
+      message: `条目「${onlyId}」当前已是最新且不在渐进目录计划中，无需重新生成`,
+    };
+  }
+
+  const isKnownModule = planModules.some((m) => m.id === onlyId);
+  if (isKnownModule) {
+    return {
+      mode: "unplanned",
+      reason: "already_covered",
+      message: `条目「${onlyId}」对应的源码目录已被现有章节覆盖，无需重复生成`,
+    };
+  }
+
+  return {
+    mode: "unplanned",
+    reason: "not_in_plan",
+    message: `条目「${onlyId}」不在当前生成计划中，无法单独生成`,
+  };
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2) {
+    if (s.startsWith('"') && s.endsWith('"')) {
+      try {
+        return JSON.parse(s) as string;
+      } catch {
+        return s.slice(1, -1);
+      }
+    }
+    if (s.startsWith("'") && s.endsWith("'")) {
+      return s.slice(1, -1).replace(/''/g, "'");
+    }
+  }
+  return s;
+}
+
+export function parseEntryFrontmatterMeta(
+  markdown: string,
+): EntryFrontmatterMeta | null {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) return null;
+  const endIdx = normalized.indexOf("\n---", 4);
+  if (endIdx < 0) return null;
+  const fm = normalized.slice(4, endIdx);
+  const lines = fm.split("\n");
+
+  let id = "";
+  let kind = "";
+  let title = "";
+  const scope: string[] = [];
+  let inScopeList = false;
+
+  for (const line of lines) {
+    if (inScopeList) {
+      const itemMatch = line.match(/^\s+-\s+(.+)$/);
+      if (itemMatch) {
+        const val = unquoteYamlScalar(itemMatch[1]!);
+        if (val) scope.push(val);
+        continue;
+      }
+      if (/^\s*$/.test(line)) continue;
+      inScopeList = false;
+    }
+
+    const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (!kv) continue;
+    const [, key, rawVal] = kv;
+    const val = (rawVal ?? "").trim();
+    if (key === "id") {
+      id = unquoteYamlScalar(val);
+    } else if (key === "kind") {
+      kind = unquoteYamlScalar(val);
+    } else if (key === "title") {
+      title = unquoteYamlScalar(val);
+    } else if (key === "scope") {
+      if (!val) {
+        inScopeList = true;
+      } else if (val.startsWith("[") && val.endsWith("]")) {
+        const inner = val.slice(1, -1).trim();
+        if (inner) {
+          for (const part of inner.split(",")) {
+            const item = unquoteYamlScalar(part);
+            if (item) scope.push(item);
+          }
+        }
+      } else {
+        const single = unquoteYamlScalar(val);
+        if (single) scope.push(single);
+      }
+    }
+  }
+
+  if (!id) return null;
+  return { id, kind: kind || "entry", title: title || id, scope };
+}
+
+function normalizeScopeDir(raw: string): string {
+  let s = raw.trim().replace(/\\/g, "/");
+  s = s.replace(/^\/+/, "");
+  s = s.replace(/\/?\*\*\/?$/, "");
+  s = s.replace(/\/\*$/, "");
+  s = s.replace(/\/+$/, "");
+  return s;
+}
+
+function scoreEntryCoveringDir(
+  entry: EntryFrontmatterMeta,
+  targetDir: string,
+): number {
+  const normDir = normalizeScopeDir(targetDir);
+  if (!normDir) return 0;
+  let best = 0;
+  for (const rawScope of entry.scope) {
+    const normScope = normalizeScopeDir(rawScope);
+    if (!normScope) continue;
+    if (normScope === normDir) {
+      best = Math.max(best, 100);
+    } else if (normDir.startsWith(`${normScope}/`)) {
+      best = Math.max(best, 70);
+    } else if (normScope.startsWith(`${normDir}/`)) {
+      best = Math.max(best, 50);
+    }
+  }
+  if (best === 0) return 0;
+  if (entry.kind === "module") best += 10;
+  const depth = entry.id.split("/").length - 1;
+  best += Math.max(0, 6 - depth * 2);
+  return best;
+}
+
+export function resolveRelatedEntries(input: {
+  currentEntryId: string;
+  relatedIds: string[];
+  existingEntries: EntryFrontmatterMeta[];
+  catalogOrder: Record<string, number> | null;
+  planTasks: PlanTaskBrief[];
+  planModules: PlanModuleBrief[];
+}): WikiRelatedEntry[] {
+  const {
+    currentEntryId,
+    relatedIds,
+    existingEntries,
+    catalogOrder,
+    planTasks,
+    planModules,
+  } = input;
+
+  const existingById = new Map<string, EntryFrontmatterMeta>();
+  for (const e of existingEntries) {
+    existingById.set(e.id, e);
+  }
+  const createTaskIds = new Set<string>(
+    planTasks.filter((t) => t.action === "create").map((t) => t.id),
+  );
+  const moduleDirById = new Map<string, string>();
+  for (const m of planModules) {
+    if (m.id && m.dir) {
+      moduleDirById.set(m.id, m.dir);
+    }
+  }
+  const coverCandidates = existingEntries.filter(
+    (e) =>
+      e.id !== currentEntryId &&
+      e.kind !== "overview" &&
+      e.kind !== "architecture" &&
+      e.scope.length > 0,
+  );
+
+  return relatedIds.map((relId): WikiRelatedEntry => {
+    if (existingById.has(relId)) {
+      return { id: relId, status: "existing" };
+    }
+    if (
+      (catalogOrder &&
+        Object.prototype.hasOwnProperty.call(catalogOrder, relId)) ||
+      createTaskIds.has(relId)
+    ) {
+      return { id: relId, status: "planned" };
+    }
+
+    const candidateDir =
+      moduleDirById.get(relId) ??
+      (relId.startsWith("modules/") ? relId.slice("modules/".length) : "");
+
+    if (candidateDir) {
+      let bestEntry: EntryFrontmatterMeta | null = null;
+      let bestScore = 0;
+      for (const candidate of coverCandidates) {
+        const score = scoreEntryCoveringDir(candidate, candidateDir);
+        if (
+          score > bestScore ||
+          (score > 0 &&
+            score === bestScore &&
+            bestEntry &&
+            candidate.id < bestEntry.id)
+        ) {
+          bestScore = score;
+          bestEntry = candidate;
+        }
+      }
+      if (bestEntry) {
+        return {
+          id: relId,
+          status: "covered",
+          targetEntryId: bestEntry.id,
+          targetTitle: bestEntry.title || bestEntry.id,
+        };
+      }
+    }
+
+    return { id: relId, status: "unavailable" };
+  });
+}
+
+function isSafeEntryIdPath(entryId: string): boolean {
+  const trimmed = entryId.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("-") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\0")
+  ) {
+    return false;
+  }
+  return trimmed
+    .split("/")
+    .every((seg) => Boolean(seg) && seg !== "." && seg !== "..");
+}
+
+export async function entryExistsOnDisk(
+  workRoot: string,
+  entryId: string,
+): Promise<boolean> {
+  if (!isSafeEntryIdPath(entryId)) return false;
+  const fullPath = path.join(
+    workRoot,
+    ".rwiki",
+    "knowledge",
+    ...entryId.split("/"),
+  ) + ".md";
+  try {
+    const st = await fs.lstat(fullPath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+export async function scanKnowledgeEntryMeta(
+  workRoot: string,
+): Promise<EntryFrontmatterMeta[]> {
+  const knowledgeDir = path.join(workRoot, ".rwiki", "knowledge");
+  try {
+    const st = await fs.lstat(knowledgeDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  const out: EntryFrontmatterMeta[] = [];
+  const MAX_ENTRIES = 300;
+  const MAX_DEPTH = 4;
+
+  const walk = async (dir: string, relPrefix: string, depth: number) => {
+    if (depth > MAX_DEPTH || out.length >= MAX_ENTRIES) return;
+    let dirents;
+    try {
+      dirents = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of dirents) {
+      if (out.length >= MAX_ENTRIES) return;
+      if (d.isSymbolicLink()) continue;
+      const full = path.join(dir, d.name);
+      if (d.isDirectory()) {
+        const nextPrefix = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+        await walk(full, nextPrefix, depth + 1);
+      } else if (d.isFile() && d.name.endsWith(".md")) {
+        try {
+          const fh = await fs.open(full, "r");
+          try {
+            const buf = Buffer.alloc(4096);
+            const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+            const head = buf.toString("utf8", 0, bytesRead);
+            const meta = parseEntryFrontmatterMeta(head);
+            if (meta) {
+              out.push(meta);
+            } else {
+              const stem = d.name.slice(0, -3);
+              const fallbackId = relPrefix ? `${relPrefix}/${stem}` : stem;
+              out.push({ id: fallbackId, kind: "entry", title: fallbackId, scope: [] });
+            }
+          } finally {
+            await fh.close();
+          }
+        } catch {
+          // ignore unreadable entry files
+        }
+      }
+    }
+  };
+
+  await walk(knowledgeDir, "", 0);
+  return out;
+}
+
+export async function inspectRwikiCatalogAndPlan(
+  binPath: string,
+  workRoot: string,
+  options?: { onlyId?: string },
+): Promise<{
+  inspected: boolean;
+  catalogOrder: Record<string, number> | null;
+  planTasks: PlanTaskBrief[];
+  planModules: PlanModuleBrief[];
+  existsOnDisk: boolean;
+}> {
+  let catalogOrder: Record<string, number> | null = null;
+  let progressParsed = false;
+
+  try {
+    const progRes = await execRwiki(
+      binPath,
+      ["-C", workRoot, "--json", "progress"],
+      { timeoutMs: 4_000, allowNonZero: true },
+    );
+    if (progRes.exitCode === 0 && progRes.stdout.trim()) {
+      const parsed = parseJsonSafe<{
+        catalog_order?: Record<string, number>;
+      }>(progRes.stdout);
+      if (parsed) {
+        progressParsed = true;
+        if (parsed.catalog_order && typeof parsed.catalog_order === "object") {
+          const cleaned: Record<string, number> = {};
+          for (const [k, v] of Object.entries(parsed.catalog_order)) {
+            const n = Number(v);
+            if (k && Number.isFinite(n) && n > 0) {
+              cleaned[k] = Math.trunc(n);
+            }
+          }
+          if (Object.keys(cleaned).length > 0) {
+            catalogOrder = cleaned;
+          }
+        }
+      }
+    }
+  } catch {
+    // fall through
+  }
+
+  // Fast path: when checking a single --only ID that is already in catalog_order,
+  // skip invoking `rwiki plan` entirely.
+  if (
+    options?.onlyId &&
+    catalogOrder &&
+    Object.prototype.hasOwnProperty.call(catalogOrder, options.onlyId)
+  ) {
+    return {
+      inspected: true,
+      catalogOrder,
+      planTasks: [],
+      planModules: [],
+      existsOnDisk: false,
+    };
+  }
+
+  let planTasks: PlanTaskBrief[] = [];
+  let planModules: PlanModuleBrief[] = [];
+  let planParsed = false;
+
+  const [planRes, existsOnDisk] = await Promise.all([
+    execRwiki(binPath, ["-C", workRoot, "--json", "plan"], {
+      timeoutMs: 6_000,
+      allowNonZero: true,
+    }).catch(() => null),
+    options?.onlyId
+      ? entryExistsOnDisk(workRoot, options.onlyId)
+      : Promise.resolve(false),
+  ]);
+
+  if (planRes && planRes.exitCode === 0 && planRes.stdout.trim()) {
+    const parsed = parseJsonSafe<{
+      tasks?: Array<{ id?: string; action?: string }>;
+      modules?: Array<{ id?: string; dir?: string; scope?: string[] }>;
+    }>(planRes.stdout);
+    if (parsed) {
+      planParsed = true;
+      planTasks = (parsed.tasks ?? [])
+        .filter((t) => Boolean(t.id))
+        .map((t) => ({ id: String(t.id), action: String(t.action ?? "") }));
+      planModules = (parsed.modules ?? [])
+        .filter((m) => Boolean(m.id))
+        .map((m) => ({
+          id: String(m.id),
+          dir: String(m.dir ?? ""),
+          scope: m.scope,
+        }));
+    }
+  }
+
+  return {
+    inspected: progressParsed || planParsed,
+    catalogOrder,
+    planTasks,
+    planModules,
+    existsOnDisk,
+  };
 }
 
 function getReleaseTargetSuffix(): { suffix: string; isZip: boolean } | null {

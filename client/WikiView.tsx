@@ -798,10 +798,15 @@ export function WikiView({
       void queryClient.invalidateQueries({
         queryKey: ["repowiki", "overview", selectedRoot],
       });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "read", selectedRoot],
+      });
     } else if (progress.completed < lastCompletedCountRef.current) {
       lastCompletedCountRef.current = progress.completed;
     }
   }, [progress, queryClient, selectedRoot]);
+
+  const [lastSeenFinished, setLastSeenFinished] = useState<string | null>(null);
 
   const actionMutation = useMutation({
     mutationFn: (payload: {
@@ -845,6 +850,27 @@ export function WikiView({
       void queryClient.invalidateQueries({
         queryKey: ["repowiki", "job", selectedRoot, targetLang],
       });
+      if (snapshot.status === "failed") {
+        pendingGenerateAfterInit.current = false;
+        if (snapshot.finishedAt) {
+          setLastSeenFinished(snapshot.finishedAt);
+        }
+        toast.error(snapshot.summary);
+        return;
+      }
+      if (snapshot.status === "succeeded") {
+        if (snapshot.finishedAt) {
+          setLastSeenFinished(snapshot.finishedAt);
+        }
+        void queryClient.invalidateQueries({
+          queryKey: ["repowiki", "overview", selectedRoot],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["repowiki", "read", selectedRoot],
+        });
+        toast.show(snapshot.summary, { variant: "success" });
+        return;
+      }
       toast.show(
         vars.only
           ? tr(
@@ -871,8 +897,7 @@ export function WikiView({
     },
   });
 
-  // Refresh overview (and chain generate after init if requested) when a job finishes.
-  const [lastSeenFinished, setLastSeenFinished] = useState<string | null>(null);
+  // Refresh overview, active reader doc (and chain generate after init if requested) when a job finishes.
   useEffect(() => {
     if (
       activeJob &&
@@ -883,6 +908,9 @@ export function WikiView({
       setLastSeenFinished(activeJob.finishedAt);
       void queryClient.invalidateQueries({
         queryKey: ["repowiki", "overview", selectedRoot],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "read", selectedRoot],
       });
       void queryClient.invalidateQueries({
         queryKey: ["repowiki", "lobby-summaries"],
@@ -1507,18 +1535,23 @@ export function WikiView({
     });
   };
 
+  // Ignore stale finished progress.json snapshots from earlier runs while a new
+  // job is still booting so we never display e.g. "初始化中 知识库已是最新".
+  const liveProgress =
+    isJobRunning && progress && !progress.active ? null : progress;
+
   const stageTitle = (() => {
     if (isPaused) return tr("已暂停", "Paused");
     if (!isGenerating) return "";
     if (activeJob?.action === "init") return tr("初始化中", "Initializing");
-    switch (progress?.stage) {
+    switch (liveProgress?.stage) {
       case "initializing":
         return tr("初始化中", "Initializing");
       case "catalog_planning":
-        return progress.catalogDepth > 0
+        return liveProgress.catalogDepth > 0
           ? tr(
-              `生成目录中（第 ${progress.catalogDepth} 级）`,
-              `Planning catalog (level ${progress.catalogDepth})`,
+              `生成目录中（第 ${liveProgress.catalogDepth} 级）`,
+              `Planning catalog (level ${liveProgress.catalogDepth})`,
             )
           : tr("生成目录中", "Planning catalog");
       case "generating":
@@ -1529,30 +1562,32 @@ export function WikiView({
   })();
 
   const cacheHitText =
-    progress && progress.cacheHitRate !== null && progress.inputTokens > 0
-      ? `${(progress.cacheHitRate <= 1 ? progress.cacheHitRate * 100 : progress.cacheHitRate).toFixed(1)}%`
+    liveProgress &&
+    liveProgress.cacheHitRate !== null &&
+    liveProgress.inputTokens > 0
+      ? `${(liveProgress.cacheHitRate <= 1 ? liveProgress.cacheHitRate * 100 : liveProgress.cacheHitRate).toFixed(1)}%`
       : null;
 
   const visualPercent = (() => {
-    if (progress?.stage === "catalog_planning") {
-      const depth = Math.max(1, progress.catalogDepth || 1);
-      const maxD = Math.max(depth, progress.catalogMaxDepth || 4);
+    if (liveProgress?.stage === "catalog_planning") {
+      const depth = Math.max(1, liveProgress.catalogDepth || 1);
+      const maxD = Math.max(depth, liveProgress.catalogMaxDepth || 4);
       return Math.min(32, Math.round(8 + (depth / maxD) * 22));
     }
-    if (progress && progress.total > 0) {
-      return Math.max(8, Math.min(100, progress.percent));
+    if (liveProgress && liveProgress.total > 0) {
+      return Math.max(8, Math.min(100, liveProgress.percent));
     }
     if (isGenerating) return 10;
     return 0;
   })();
 
   const stageSubtitle = (() => {
-    if (progress?.stage === "catalog_planning") {
-      if (progress.message) return progress.message;
-      if (progress.catalogPlanned > 0) {
+    if (liveProgress?.stage === "catalog_planning") {
+      if (liveProgress.message) return liveProgress.message;
+      if (liveProgress.catalogPlanned > 0) {
         return tr(
-          `已规划 ${progress.catalogPlanned} 个目录节点，正在逐级展开子目录...`,
-          `Planned ${progress.catalogPlanned} catalog nodes, expanding sections...`,
+          `已规划 ${liveProgress.catalogPlanned} 个目录节点，正在逐级展开子目录...`,
+          `Planned ${liveProgress.catalogPlanned} catalog nodes, expanding sections...`,
         );
       }
       return tr(
@@ -1560,20 +1595,20 @@ export function WikiView({
         "Planning top-level documentation catalog...",
       );
     }
-    if (progress && progress.total > 0) {
-      const pct = progress.percent.toFixed(1);
+    if (liveProgress && liveProgress.total > 0) {
+      const pct = liveProgress.percent.toFixed(1);
       if (isPaused) {
         return tr(
-          `已暂停，已完成 ${progress.completed}/${progress.total} (${pct}%)，可随时从断点继续`,
-          `Paused at ${progress.completed}/${progress.total} (${pct}%). Resume anytime.`,
+          `已暂停，已完成 ${liveProgress.completed}/${liveProgress.total} (${pct}%)，可随时从断点继续`,
+          `Paused at ${liveProgress.completed}/${liveProgress.total} (${pct}%). Resume anytime.`,
         );
       }
       return tr(
-        `正在生成，已完成 ${progress.completed}/${progress.total} (${pct}%)，处理中 ${progress.running}，失败 ${progress.failed}`,
-        `Generating ${progress.completed}/${progress.total} (${pct}%), running ${progress.running}, failed ${progress.failed}`,
+        `正在生成，已完成 ${liveProgress.completed}/${liveProgress.total} (${pct}%)，处理中 ${liveProgress.running}，失败 ${liveProgress.failed}`,
+        `Generating ${liveProgress.completed}/${liveProgress.total} (${pct}%), running ${liveProgress.running}, failed ${liveProgress.failed}`,
       );
     }
-    if (progress?.message) return progress.message;
+    if (liveProgress?.message) return liveProgress.message;
     if (activeJob?.action === "init") {
       return tr(
         "正在初始化 .rwiki 工作区配置...",
@@ -1587,10 +1622,10 @@ export function WikiView({
   })();
 
   const statusPillText = isGenerating
-    ? progress && progress.total > 0
+    ? liveProgress && liveProgress.total > 0
       ? tr(
-          `正在生成 ${progress.completed}/${progress.total}`,
-          `Generating ${progress.completed}/${progress.total}`,
+          `正在生成 ${liveProgress.completed}/${liveProgress.total}`,
+          `Generating ${liveProgress.completed}/${liveProgress.total}`,
         )
       : tr("正在生成...", "Generating...")
     : isPaused

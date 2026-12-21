@@ -84,13 +84,17 @@ import {
 } from "./lang-workspace";
 import {
   buildAugmentedEnv,
+  entryExistsOnDisk,
   execRwiki,
   getDefaultSettings,
   getRwikiConfigPath,
+  inspectRwikiCatalogAndPlan,
   installRwikiBinary,
   parseJsonSafe,
   redactSecrets,
+  resolveRelatedEntries,
   resolveRwikiBinary,
+  scanKnowledgeEntryMeta,
   syncSettingsToRwikiConfig,
   type WikiJobManager,
 } from "./rwiki";
@@ -869,6 +873,57 @@ export function createHandlers(
         rawSources = sourcesJson?.sources ?? [];
       }
 
+      const relatedIds = readJson.related ?? [];
+      let relatedItems: RpcOutput<typeof wikiReadRpc>["relatedItems"] = [];
+      if (relatedIds.length > 0) {
+        const existenceFlags = await Promise.all(
+          relatedIds.map((relId) => entryExistsOnDisk(target.effectiveRoot, relId)),
+        );
+        const hasMissing = existenceFlags.some((exists) => !exists);
+        if (!hasMissing) {
+          relatedItems = relatedIds.map((id) => ({ id, status: "existing" as const }));
+        } else {
+          const inspection = await inspectRwikiCatalogAndPlan(
+            bin.path,
+            target.effectiveRoot,
+          );
+          if (!inspection.inspected) {
+            relatedItems = undefined;
+          } else {
+            const createTaskIds = new Set(
+              inspection.planTasks
+                .filter((t) => t.action === "create")
+                .map((t) => t.id),
+            );
+            const needsScopeScan = relatedIds.some(
+              (relId, idx) =>
+                !existenceFlags[idx] &&
+                !(
+                  inspection.catalogOrder &&
+                  Object.prototype.hasOwnProperty.call(
+                    inspection.catalogOrder,
+                    relId,
+                  )
+                ) &&
+                !createTaskIds.has(relId),
+            );
+            const existingEntries = needsScopeScan
+              ? await scanKnowledgeEntryMeta(target.effectiveRoot)
+              : relatedIds
+                  .filter((_, idx) => existenceFlags[idx])
+                  .map((id) => ({ id, kind: "entry", title: id, scope: [] }));
+            relatedItems = resolveRelatedEntries({
+              currentEntryId: readJson.id ?? input.entryId,
+              relatedIds,
+              existingEntries,
+              catalogOrder: inspection.catalogOrder,
+              planTasks: inspection.planTasks,
+              planModules: inspection.planModules,
+            });
+          }
+        }
+      }
+
       return {
         id: readJson.id ?? input.entryId,
         kind: readJson.kind ?? "entry",
@@ -878,7 +933,8 @@ export function createHandlers(
         freshness: readJson.freshness ?? "unknown",
         managed: Boolean(readJson.managed),
         tags: readJson.tags ?? [],
-        related: readJson.related ?? [],
+        related: relatedIds,
+        relatedItems,
         origin: readJson.origin ?? null,
         sections: (readJson.sections ?? []).map((s) => ({
           anchor: String(s.anchor ?? ""),

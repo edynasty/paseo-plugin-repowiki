@@ -123,6 +123,15 @@ export const wikiSourceCitationSchema = z.object({
   current: z.string().optional(),
 });
 
+export const wikiRelatedEntrySchema = z.object({
+  id: z.string(),
+  status: z.enum(["existing", "planned", "covered", "unavailable"]),
+  targetEntryId: z.string().optional(),
+  targetTitle: z.string().optional(),
+});
+
+export type WikiRelatedEntry = z.infer<typeof wikiRelatedEntrySchema>;
+
 export const wikiReadRpc = defineRpc({
   name: "repowiki.read",
   input: z.object({
@@ -140,6 +149,7 @@ export const wikiReadRpc = defineRpc({
     managed: z.boolean(),
     tags: z.array(z.string()),
     related: z.array(z.string()),
+    relatedItems: z.array(wikiRelatedEntrySchema).optional(),
     origin: z
       .object({
         by: z.string().optional(),
