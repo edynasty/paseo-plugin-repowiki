@@ -333,6 +333,28 @@ function TreeNodeRow({
           >
             {node.name}
           </Text>
+          {node.entry?.preview && (
+            <View
+              style={{
+                paddingHorizontal: 5,
+                paddingVertical: 1,
+                borderRadius: 4,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: theme.colors.accent,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 9.5,
+                  fontWeight: "600",
+                  color: theme.colors.accent,
+                }}
+              >
+                {tr("预览", "Preview")}
+              </Text>
+            </View>
+          )}
         </View>
 
         {isRunning ? (

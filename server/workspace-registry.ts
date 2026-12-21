@@ -45,6 +45,15 @@ function emptyGithubWikiSyncRecord(): GithubWikiSyncRecord {
   };
 }
 
+export interface GitSyncWatcherRecord {
+  mode: "local" | "in-repo" | "git-branch";
+  role: "reader" | "maintainer" | "publisher";
+  autoPull: boolean;
+  autoPush: boolean;
+  autoCheckRemote: boolean;
+  updatedAt: string;
+}
+
 export interface WorkspaceRegistryData {
   version: 1;
   customProjects: CustomProjectEntry[];
@@ -53,6 +62,7 @@ export interface WorkspaceRegistryData {
   exportConfigs: Record<string, SpaceExportConfig>;
   customPrompts: Record<string, string>;
   githubWikiSync: Record<string, GithubWikiSyncRecord>;
+  gitSyncRoots: Record<string, GitSyncWatcherRecord>;
 }
 
 const SKIP_SCAN_DIRS = new Set([
@@ -297,6 +307,7 @@ function emptyRegistry(): WorkspaceRegistryData {
     exportConfigs: {},
     customPrompts: {},
     githubWikiSync: {},
+    gitSyncRoots: {},
   };
 }
 
@@ -548,6 +559,29 @@ function sanitizeGithubWikiSync(
   return out;
 }
 
+function sanitizeGitSyncRoots(
+  raw: unknown,
+): Record<string, GitSyncWatcherRecord> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, GitSyncWatcherRecord> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k.trim() || !isRecord(v)) continue;
+    const mode =
+      v.mode === "in-repo" || v.mode === "git-branch" ? v.mode : "local";
+    const role =
+      v.role === "reader" || v.role === "publisher" ? v.role : "maintainer";
+    out[k] = {
+      mode,
+      role,
+      autoPull: Boolean(v.autoPull),
+      autoPush: Boolean(v.autoPush),
+      autoCheckRemote: Boolean(v.autoCheckRemote),
+      updatedAt: typeof v.updatedAt === "string" ? v.updatedAt : "",
+    };
+  }
+  return out;
+}
+
 async function readRegistryUnlocked(): Promise<WorkspaceRegistryData> {
   const filePath = getRegistryFilePath();
   try {
@@ -561,6 +595,7 @@ async function readRegistryUnlocked(): Promise<WorkspaceRegistryData> {
       exportConfigs: sanitizeExportConfigs(parsed.exportConfigs),
       customPrompts: sanitizeCustomPrompts(parsed.customPrompts),
       githubWikiSync: sanitizeGithubWikiSync(parsed.githubWikiSync),
+      gitSyncRoots: sanitizeGitSyncRoots(parsed.gitSyncRoots),
     };
   } catch {
     return emptyRegistry();
@@ -791,6 +826,29 @@ export async function removeCustomProject(
     reg.customProjects = reg.customProjects.filter((p) => p.id !== id);
   });
   return { ok: true, customProjects: data.customProjects };
+}
+
+export async function getGitSyncWatcherRecord(
+  rootPath: string,
+): Promise<GitSyncWatcherRecord | null> {
+  const canonical = await canonicalizeDir(rootPath);
+  const reg = await readWorkspaceRegistry();
+  return reg.gitSyncRoots[canonical] ?? null;
+}
+
+export async function upsertGitSyncWatcherRecord(
+  rootPath: string,
+  record: GitSyncWatcherRecord,
+): Promise<GitSyncWatcherRecord> {
+  const canonical = await canonicalizeDir(rootPath);
+  await updateWorkspaceRegistry((reg) => {
+    if (record.mode === "local") {
+      delete reg.gitSyncRoots[canonical];
+    } else {
+      reg.gitSyncRoots[canonical] = record;
+    }
+  });
+  return record;
 }
 
 export async function setWorkspaceIgnored(

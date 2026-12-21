@@ -29,6 +29,19 @@ import type {
   wikiGithubSyncInstallRpc,
   wikiGithubSyncPushRpc,
   wikiGithubSyncStatusRpc,
+  wikiGitMergeResolveRpc,
+  wikiGitMergeSetupRpc,
+  wikiGitMergeStatusRpc,
+  wikiGitSyncConfigGetRpc,
+  wikiGitSyncConfigSaveRpc,
+  wikiGitSyncHistoryRpc,
+  wikiGitSyncMigrateCheckRpc,
+  wikiGitSyncPreviewRpc,
+  wikiGitSyncPullRpc,
+  wikiGitSyncPushRpc,
+  wikiGitSyncRunRpc,
+  wikiGitSyncStatusRpc,
+  wikiGitSyncTestRpc,
   wikiHooksToggleRpc,
   wikiIgnoredWorkspacesSetRpc,
   wikiInstallRwikiRpc,
@@ -74,6 +87,21 @@ import {
   installGithubWikiSyncWorkflow,
   pushGithubWikiNow,
 } from "./github-wiki-sync";
+import {
+  checkGitSyncMigration,
+  getGitMergeStatus,
+  getGitSyncConfig,
+  getGitSyncHistory,
+  getGitSyncStatus,
+  resolveGitMergeConflicts,
+  runGitSyncOrchestrate,
+  runGitSyncPreview,
+  runGitSyncPull,
+  runGitSyncPush,
+  saveGitSyncConfig,
+  setupGitMergeDriver,
+  testGitSyncConnection,
+} from "./git-sync";
 import { computeWikiStats } from "./stats";
 import {
   getSecondaryLangWorkspaceDir,
@@ -779,6 +807,7 @@ export function createHandlers(
           summary: e.summary,
           basis: e.basis,
           freshness: e.freshness,
+          preview: Boolean((e as { preview?: unknown }).preview) || undefined,
         }));
 
       const catalog = (overviewJson?.catalog ?? []).map((group) => ({
@@ -792,6 +821,7 @@ export function createHandlers(
             summary: e.summary,
             basis: e.basis,
             freshness: e.freshness,
+            preview: Boolean((e as { preview?: unknown }).preview) || undefined,
           })),
       }));
 
@@ -2177,6 +2207,139 @@ export function createHandlers(
         target.effectiveLanguage || currentSettings.defaultLanguage || "zh-CN",
         currentSettings,
       );
+    },
+
+    async gitSyncStatus(
+      input: RpcInput<typeof wikiGitSyncStatusRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncStatusRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return getGitSyncStatus(input.rootPath, {
+        checkRemote: input.checkRemote,
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitSyncConfigGet(
+      input: RpcInput<typeof wikiGitSyncConfigGetRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncConfigGetRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return getGitSyncConfig(input.rootPath, {
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitSyncConfigSave(
+      input: RpcInput<typeof wikiGitSyncConfigSaveRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncConfigSaveRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return saveGitSyncConfig(input.rootPath, input.config, {
+        applyHooks: input.applyHooks,
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitSyncTest(
+      input: RpcInput<typeof wikiGitSyncTestRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncTestRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return testGitSyncConnection(input.rootPath, {
+        mode: input.mode,
+        targetType: input.targetType,
+        remote: input.remote,
+        remoteUrl: input.remoteUrl,
+        branch: input.branch,
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitSyncPull(
+      input: RpcInput<typeof wikiGitSyncPullRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncPullRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return runGitSyncPull(input.rootPath, {
+        force: input.force,
+        dryRun: input.dryRun,
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitSyncPush(
+      input: RpcInput<typeof wikiGitSyncPushRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncPushRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return runGitSyncPush(input.rootPath, {
+        dryRun: input.dryRun,
+        message: input.message,
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitSyncRun(
+      input: RpcInput<typeof wikiGitSyncRunRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncRunRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return runGitSyncOrchestrate(input.rootPath, {
+        dryRun: input.dryRun,
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitSyncHistory(
+      input: RpcInput<typeof wikiGitSyncHistoryRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncHistoryRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return getGitSyncHistory(input.rootPath, {
+        limit: input.limit,
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitSyncMigrateCheck(
+      input: RpcInput<typeof wikiGitSyncMigrateCheckRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncMigrateCheckRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return checkGitSyncMigration(input.rootPath, input.targetMode, {
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitSyncPreview(
+      input: RpcInput<typeof wikiGitSyncPreviewRpc>,
+    ): Promise<RpcOutput<typeof wikiGitSyncPreviewRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return runGitSyncPreview(input.rootPath, input.action, {
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitMergeStatus(
+      input: RpcInput<typeof wikiGitMergeStatusRpc>,
+    ): Promise<RpcOutput<typeof wikiGitMergeStatusRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return getGitMergeStatus(input.rootPath, {
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitMergeSetup(
+      input: RpcInput<typeof wikiGitMergeSetupRpc>,
+    ): Promise<RpcOutput<typeof wikiGitMergeSetupRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return setupGitMergeDriver(input.rootPath, {
+        uninstall: input.uninstall,
+        rwikiPath: currentSettings.rwikiPath,
+      });
+    },
+
+    async gitMergeResolve(
+      input: RpcInput<typeof wikiGitMergeResolveRpc>,
+    ): Promise<RpcOutput<typeof wikiGitMergeResolveRpc>> {
+      const currentSettings = await readCurrentSettings(settingsHandle);
+      return resolveGitMergeConflicts(input.rootPath, {
+        applyPath: input.applyPath,
+        content: input.content,
+        rwikiPath: currentSettings.rwikiPath,
+      });
     },
   };
 }

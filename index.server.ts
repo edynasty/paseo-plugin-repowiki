@@ -22,6 +22,19 @@ import {
   wikiGithubSyncInstallRpc,
   wikiGithubSyncPushRpc,
   wikiGithubSyncStatusRpc,
+  wikiGitMergeResolveRpc,
+  wikiGitMergeSetupRpc,
+  wikiGitMergeStatusRpc,
+  wikiGitSyncConfigGetRpc,
+  wikiGitSyncConfigSaveRpc,
+  wikiGitSyncHistoryRpc,
+  wikiGitSyncMigrateCheckRpc,
+  wikiGitSyncPreviewRpc,
+  wikiGitSyncPullRpc,
+  wikiGitSyncPushRpc,
+  wikiGitSyncRunRpc,
+  wikiGitSyncStatusRpc,
+  wikiGitSyncTestRpc,
   wikiHooksToggleRpc,
   wikiIgnoredWorkspacesSetRpc,
   wikiInstallRwikiRpc,
@@ -48,6 +61,11 @@ import { createHandlers } from "./server/handlers";
 import { HookAutoSyncWatcher } from "./server/auto-sync-watcher";
 import { publishGithubPagesNow } from "./server/github-pages-sync";
 import { pushGithubWikiNow } from "./server/github-wiki-sync";
+import {
+  getGitSyncConfig,
+  getGitSyncStatus,
+  runGitSyncPush,
+} from "./server/git-sync";
 import {
   getDefaultSettings,
   syncSettingsToRwikiConfig,
@@ -128,6 +146,36 @@ export default function contribute(server: PluginServerContext) {
           `[paseo-plugin-repowiki] GitHub Pages auto-publish failed (${rootPath}): ${res.message}`,
         );
       }
+    }
+    // Generic Git Wiki auto-push (Codeup / GitLab / Gitee / GitHub independent branch or in-repo)
+    // Only triggers when this machine is explicitly authorized as publisher + autoPush on an allowed branch.
+    try {
+      const state = await settings.read();
+      const rwikiPath =
+        state.status === "ready" ? state.values.rwikiPath : undefined;
+      const cfgRes = await getGitSyncConfig(rootPath, { rwikiPath });
+      const cfg = cfgRes.config;
+      if (
+        cfg &&
+        cfg.mode !== "local" &&
+        cfg.role === "publisher" &&
+        cfg.autoPush &&
+        (cfg.mode === "git-branch" || cfg.autoCommitInRepo)
+      ) {
+        const stRes = await getGitSyncStatus(rootPath, { rwikiPath });
+        if (stRes.report?.onSourceBranch) {
+          const pushRes = await runGitSyncPush(rootPath, { rwikiPath });
+          if (!pushRes.ok) {
+            console.error(
+              `[paseo-plugin-repowiki] Git Wiki auto-push failed (${rootPath}): ${pushRes.message}`,
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.error(
+        `[paseo-plugin-repowiki] Git Wiki auto-push error (${rootPath}): ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   });
   const autoSyncWatcher = new HookAutoSyncWatcher();
@@ -273,6 +321,19 @@ export default function contribute(server: PluginServerContext) {
     handlers.githubPagesInstallWorkflow,
   );
   server.handle(wikiStatsRpc, handlers.stats);
+  server.handle(wikiGitSyncStatusRpc, handlers.gitSyncStatus);
+  server.handle(wikiGitSyncConfigGetRpc, handlers.gitSyncConfigGet);
+  server.handle(wikiGitSyncConfigSaveRpc, handlers.gitSyncConfigSave);
+  server.handle(wikiGitSyncTestRpc, handlers.gitSyncTest);
+  server.handle(wikiGitSyncPullRpc, handlers.gitSyncPull);
+  server.handle(wikiGitSyncPushRpc, handlers.gitSyncPush);
+  server.handle(wikiGitSyncRunRpc, handlers.gitSyncRun);
+  server.handle(wikiGitSyncHistoryRpc, handlers.gitSyncHistory);
+  server.handle(wikiGitSyncMigrateCheckRpc, handlers.gitSyncMigrateCheck);
+  server.handle(wikiGitSyncPreviewRpc, handlers.gitSyncPreview);
+  server.handle(wikiGitMergeStatusRpc, handlers.gitMergeStatus);
+  server.handle(wikiGitMergeSetupRpc, handlers.gitMergeSetup);
+  server.handle(wikiGitMergeResolveRpc, handlers.gitMergeResolve);
 
   return async () => {
     unsubscribeSettings();

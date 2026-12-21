@@ -35,6 +35,11 @@ import {
   wikiGithubSyncInstallRpc,
   wikiGithubSyncPushRpc,
   wikiGithubSyncStatusRpc,
+  wikiGitSyncPreviewRpc,
+  wikiGitSyncPullRpc,
+  wikiGitSyncPushRpc,
+  wikiGitSyncRunRpc,
+  wikiGitSyncStatusRpc,
   wikiHooksToggleRpc,
   wikiIgnoredWorkspacesSetRpc,
   wikiInstallRwikiRpc,
@@ -53,13 +58,16 @@ import { CompositeSpaceModal } from "./CompositeSpaceModal";
 import { DirectoryScannerModal } from "./DirectoryScannerModal";
 import { ExportConfigModal } from "./ExportConfigModal";
 import { formatDateTime } from "./format";
+import { GitSyncModal } from "./GitSyncModal";
 import { useUiLocale } from "./i18n";
 import { InstallRwikiConfirmModal } from "./InstallRwikiConfirmModal";
 import { TriggerHistoryPanel } from "./TriggerHistoryPanel";
 import { WikiChatDrawer } from "./WikiChatDrawer";
+import { WikiConflictModal } from "./WikiConflictModal";
 import { WikiLobby } from "./WikiLobby";
 import { WikiReader, WikiTabBar, type WikiTab } from "./WikiReader";
 import { WikiStatsPanel } from "./WikiStatsPanel";
+import { WikiSyncHistoryModal } from "./WikiSyncHistoryModal";
 import { flattenWikiTreeEntries, WikiTree } from "./WikiTree";
 
 export interface WikiViewProps {
@@ -205,6 +213,11 @@ export function WikiView({
     Array<{ moduleName: string; sourcePath: string; isGitRepo: boolean }>
   >([]);
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [gitSyncModalOpen, setGitSyncModalOpen] = useState(false);
+  const [syncHistoryModalOpen, setSyncHistoryModalOpen] = useState(false);
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
+  const [syncMenuOpen, setSyncMenuOpen] = useState(false);
+  const [impactExpanded, setImpactExpanded] = useState(false);
   const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
   const restoredProjectRef = useRef<string>("");
   const [mobileShowDetail, setMobileShowDetail] = useState(
@@ -412,6 +425,11 @@ export function WikiView({
   const removeFolderRpc = useRpc(wikiProjectSpacesRemoveFolderRpc);
   const setWorkspaceIgnored = useRpc(wikiIgnoredWorkspacesSetRpc);
   const fetchExportConfig = useRpc(wikiExportConfigGetRpc);
+  const fetchGitSyncStatus = useRpc(wikiGitSyncStatusRpc);
+  const runGitSyncPullRpc = useRpc(wikiGitSyncPullRpc);
+  const runGitSyncPushRpc = useRpc(wikiGitSyncPushRpc);
+  const runGitSyncNowRpc = useRpc(wikiGitSyncRunRpc);
+  const runGitSyncPreviewRpc = useRpc(wikiGitSyncPreviewRpc);
 
   const registryQuery = useQuery({
     queryKey: ["repowiki", "registry"],
@@ -640,6 +658,92 @@ export function WikiView({
     enabled: Boolean(selectedRoot),
     staleTime: 30_000,
   });
+
+  const gitSyncStatusQuery = useQuery({
+    queryKey: ["repowiki", "git-sync-status", selectedRoot],
+    queryFn: () => fetchGitSyncStatus({ rootPath: selectedRoot }),
+    enabled: Boolean(selectedRoot),
+    staleTime: 15_000,
+  });
+
+  const refreshGitSyncViews = useCallback(() => {
+    void queryClient.invalidateQueries({
+      queryKey: ["repowiki", "git-sync-status", selectedRoot],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["repowiki", "overview", selectedRoot],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["repowiki", "read", selectedRoot],
+    });
+  }, [queryClient, selectedRoot]);
+
+  const gitSyncPullMutation = useMutation({
+    mutationFn: () => runGitSyncPullRpc({ rootPath: selectedRoot }),
+    onSuccess: (res) => {
+      refreshGitSyncViews();
+      if (!res.ok) {
+        toast.error(res.message);
+        return;
+      }
+      toast.show(res.message, { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const gitSyncPushMutation = useMutation({
+    mutationFn: () => runGitSyncPushRpc({ rootPath: selectedRoot }),
+    onSuccess: (res) => {
+      refreshGitSyncViews();
+      if (!res.ok) {
+        toast.error(res.message);
+        return;
+      }
+      toast.show(res.message, { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const gitSyncRunMutation = useMutation({
+    mutationFn: () => runGitSyncNowRpc({ rootPath: selectedRoot }),
+    onSuccess: (res) => {
+      refreshGitSyncViews();
+      if (!res.ok) {
+        toast.error(res.message);
+        return;
+      }
+      toast.show(res.message, { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const gitSyncPreviewMutation = useMutation({
+    mutationFn: (action: "generate" | "clean") =>
+      runGitSyncPreviewRpc({ rootPath: selectedRoot, action }),
+    onSuccess: (res) => {
+      refreshGitSyncViews();
+      if (!res.ok) {
+        toast.error(res.message);
+        return;
+      }
+      toast.show(res.message, { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const gitSyncReport = gitSyncStatusQuery.data?.report ?? null;
+  const gitSyncBusy =
+    gitSyncPullMutation.isPending ||
+    gitSyncPushMutation.isPending ||
+    gitSyncRunMutation.isPending;
 
   const githubPagesPublishMutation = useMutation({
     mutationFn: () => publishGithubPages({ rootPath: selectedRoot }),
@@ -3380,6 +3484,548 @@ export function WikiView({
         </View>
       )}
 
+      {/* Generic Git Wiki Sync Status Strip + Feature Branch Preview Banner */}
+      {gitSyncReport && (initialized || gitSyncReport.wikiStorage !== "local") && (
+        <View
+          style={{
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 8,
+              paddingHorizontal: 14,
+              paddingVertical: 7,
+            }}
+          >
+            {/* Left: Source branch/commit + sync status + pages */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+                flexShrink: 1,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                {gitSyncReport.sourceBranch || overview?.branch || "main"}
+                {gitSyncReport.sourceCommit
+                  ? ` · ${gitSyncReport.sourceCommit}`
+                  : ""}
+              </Text>
+              <View
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 99,
+                  backgroundColor:
+                    gitSyncReport.status === "conflict"
+                      ? theme.colors.statusDanger
+                      : gitSyncReport.status === "outdated" ||
+                          gitSyncReport.status === "local_modified" ||
+                          gitSyncReport.status === "remote_ahead"
+                        ? theme.colors.statusWarning
+                        : theme.colors.surface2,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "600",
+                    color:
+                      gitSyncReport.status === "conflict" ||
+                      gitSyncReport.status === "outdated" ||
+                      gitSyncReport.status === "local_modified" ||
+                      gitSyncReport.status === "remote_ahead"
+                        ? theme.colors.accentForeground
+                        : theme.colors.statusSuccess,
+                  }}
+                >
+                  {gitSyncReport.status === "conflict"
+                    ? tr("存在冲突", "Conflicts")
+                    : gitSyncReport.status === "updating"
+                      ? tr("正在更新", "Updating")
+                      : gitSyncReport.status === "outdated"
+                        ? gitSyncReport.behindCommits > 0
+                          ? tr(
+                              `落后 ${gitSyncReport.behindCommits} 个提交`,
+                              `Behind ${gitSyncReport.behindCommits} commits`,
+                            )
+                          : tr("有待更新章节", "Outdated")
+                        : gitSyncReport.status === "branch_diff"
+                          ? tr("存在分支差异", "Branch diff")
+                          : gitSyncReport.status === "local_modified"
+                            ? tr("本地有修改", "Local changes")
+                            : gitSyncReport.status === "remote_ahead"
+                              ? tr("远端有更新", "Remote updated")
+                              : tr("已同步", "Synced")}
+                </Text>
+              </View>
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
+                {tr(
+                  `${gitSyncReport.pages} 个章节`,
+                  `${gitSyncReport.pages} chapters`,
+                )}
+                {gitSyncReport.wikiStorage === "git-branch"
+                  ? ` · ${gitSyncReport.wikiBranch || "rwiki-docs"}`
+                  : gitSyncReport.wikiStorage === "in-repo"
+                    ? tr(" · 随代码库", " · In-repo")
+                    : tr(" · 仅本地", " · Local")}
+              </Text>
+            </View>
+
+            {/* Right: Update / Sync menu / Storage settings */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+              }}
+            >
+              {gitSyncReport.status === "conflict" && (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setConflictModalOpen(true)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 9,
+                    paddingVertical: 4.5,
+                    borderRadius: 6,
+                    backgroundColor: theme.colors.statusDanger,
+                  }}
+                >
+                  <Icon
+                    name="GitMerge"
+                    size={11}
+                    color={theme.colors.accentForeground}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: "600",
+                      color: theme.colors.accentForeground,
+                    }}
+                  >
+                    {tr("处理冲突", "Resolve Conflicts")}
+                  </Text>
+                </Pressable>
+              )}
+
+              <Pressable
+                accessibilityRole="button"
+                disabled={isJobRunning || !initialized}
+                onPress={() =>
+                  actionMutation.mutate({
+                    action: "update",
+                    language: activeLanguage,
+                    createMissing: true,
+                    evolveCatalog: true,
+                  })
+                }
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 9,
+                  paddingVertical: 4.5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: isJobRunning || !initialized ? 0.5 : 1,
+                }}
+              >
+                <Icon
+                  name="RefreshCw"
+                  size={11}
+                  color={theme.colors.foreground}
+                />
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "500",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  {tr("更新 Wiki", "Update Wiki")}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                disabled={gitSyncBusy}
+                onPress={() => setSyncMenuOpen((v) => !v)}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 9,
+                  paddingVertical: 4.5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: syncMenuOpen
+                    ? theme.colors.accent
+                    : theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: gitSyncBusy ? 0.6 : 1,
+                }}
+              >
+                <Icon
+                  name="GitBranch"
+                  size={11}
+                  color={theme.colors.foreground}
+                />
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "500",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  {gitSyncBusy ? tr("同步中...", "Syncing...") : tr("同步", "Sync")}
+                </Text>
+                <Icon
+                  name={syncMenuOpen ? "ChevronUp" : "ChevronDown"}
+                  size={11}
+                  color={theme.colors.foregroundMuted}
+                />
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={tr("Wiki 存储与同步设置", "Wiki Sync Settings")}
+                onPress={() => setGitSyncModalOpen(true)}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 9,
+                  paddingVertical: 4.5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                }}
+              >
+                <Icon
+                  name="Settings"
+                  size={11}
+                  color={theme.colors.foregroundMuted}
+                />
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  {tr("存储与同步", "Storage & Sync")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {/* Collapsible Sync Action Strip */}
+          {syncMenuOpen && (
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 8,
+                paddingHorizontal: 14,
+                paddingVertical: 7,
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+              }}
+            >
+              <Pressable
+                disabled={gitSyncBusy}
+                onPress={() => {
+                  setSyncMenuOpen(false);
+                  gitSyncRunMutation.mutate();
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.accent,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  {tr("一键同步", "Sync Now")}
+                </Text>
+              </Pressable>
+              <Pressable
+                disabled={gitSyncBusy || gitSyncReport.wikiStorage === "local"}
+                onPress={() => {
+                  setSyncMenuOpen(false);
+                  gitSyncPullMutation.mutate();
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  opacity: gitSyncReport.wikiStorage === "local" ? 0.45 : 1,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
+                  {tr("拉取远端 Wiki", "Pull Wiki")}
+                </Text>
+              </Pressable>
+              <Pressable
+                disabled={gitSyncBusy || gitSyncReport.wikiStorage === "local"}
+                onPress={() => {
+                  setSyncMenuOpen(false);
+                  gitSyncPushMutation.mutate();
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  opacity: gitSyncReport.wikiStorage === "local" ? 0.45 : 1,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
+                  {tr("推送 Wiki 到远端", "Push Wiki")}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  setSyncMenuOpen(false);
+                  setSyncHistoryModalOpen(true);
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
+                  {tr("历史版本", "History")}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  setSyncMenuOpen(false);
+                  setConflictModalOpen(true);
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
+                  {tr("冲突检查与解决", "Conflicts")}
+                </Text>
+              </Pressable>
+            </View>
+          )}
+
+          {/* Feature Branch Divergence & Local Incremental Preview Banner */}
+          {!gitSyncReport.onSourceBranch &&
+            (gitSyncReport.divergedCommits > 0 ||
+              gitSyncReport.affectedPages > 0 ||
+              gitSyncReport.previewEntries.length > 0) && (
+              <View
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderTopWidth: 1,
+                  borderTopColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  gap: 6,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: theme.colors.foreground,
+                      flexShrink: 1,
+                    }}
+                  >
+                    {tr(
+                      `当前代码：${gitSyncReport.currentBranch || "当前分支"} · 正在阅读：${gitSyncReport.sourceBranch || "main"} 分支的 Wiki`,
+                      `Branch: ${gitSyncReport.currentBranch || "current"} · Reading Wiki from: ${gitSyncReport.sourceBranch || "main"}`,
+                    )}
+                    {gitSyncReport.divergedCommits > 0 ||
+                    gitSyncReport.affectedPages > 0
+                      ? tr(
+                          `（相对主干 ${gitSyncReport.divergedCommits} 个提交，预计影响 ${gitSyncReport.affectedPages} 个章节）`,
+                          ` (+${gitSyncReport.divergedCommits} commits, ~${gitSyncReport.affectedPages} chapters affected)`,
+                        )
+                      : ""}
+                    {gitSyncReport.previewEntries.length > 0
+                      ? tr(
+                          ` · 已叠加 ${gitSyncReport.previewEntries.length} 篇本地预览`,
+                          ` · ${gitSyncReport.previewEntries.length} local preview entries active`,
+                        )
+                      : ""}
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    {gitSyncReport.affectedEntries.length > 0 && (
+                      <Pressable
+                        onPress={() => setImpactExpanded((v) => !v)}
+                        style={{
+                          paddingHorizontal: 9,
+                          paddingVertical: 4,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface0,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11.5,
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {impactExpanded
+                            ? tr("收起影响范围", "Hide Impact")
+                            : tr("查看影响范围", "View Impact")}
+                        </Text>
+                      </Pressable>
+                    )}
+                    <Pressable
+                      disabled={gitSyncPreviewMutation.isPending}
+                      onPress={() => gitSyncPreviewMutation.mutate("generate")}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 4,
+                        borderRadius: 6,
+                        backgroundColor: theme.colors.accent,
+                        opacity: gitSyncPreviewMutation.isPending ? 0.6 : 1,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: "600",
+                          color: theme.colors.accentForeground,
+                        }}
+                      >
+                        {gitSyncPreviewMutation.isPending
+                          ? tr("生成预览中...", "Generating...")
+                          : tr("生成本地预览", "Generate Local Preview")}
+                      </Text>
+                    </Pressable>
+                    {gitSyncReport.previewEntries.length > 0 && (
+                      <Pressable
+                        disabled={gitSyncPreviewMutation.isPending}
+                        onPress={() => gitSyncPreviewMutation.mutate("clean")}
+                        style={{
+                          paddingHorizontal: 9,
+                          paddingVertical: 4,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11.5,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {tr("清理预览", "Clean Preview")}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                </View>
+
+                {impactExpanded && gitSyncReport.affectedEntries.length > 0 && (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      gap: 6,
+                      paddingTop: 2,
+                    }}
+                  >
+                    {gitSyncReport.affectedEntries.map((id) => (
+                      <Pressable
+                        key={id}
+                        onPress={() => handleOpenEntry(id)}
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: 5,
+                          borderWidth: 1,
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface0,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            color: theme.colors.accent,
+                          }}
+                        >
+                          {id}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
+              </View>
+            )}
+        </View>
+      )}
+
       {/* Main Split Workspace */}
       {overviewQuery.isLoading ? (
         <Loading />
@@ -5564,6 +6210,46 @@ export function WikiView({
                           paddingHorizontal: 14,
                         }}
                       >
+                        {/* Wiki 存储与同步（Codeup / GitLab / Gitee / GitHub / 独立分支） */}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={tr("Wiki 存储与同步", "Wiki Storage & Sync")}
+                          onPress={() => setGitSyncModalOpen(true)}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 10,
+                            gap: 8,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {tr("Wiki 存储与同步 (Git)", "Wiki Storage & Sync (Git)")}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 12,
+                              color: theme.colors.accent,
+                              flexShrink: 1,
+                            }}
+                          >
+                            {gitSyncReport?.wikiStorage === "git-branch"
+                              ? tr(
+                                  `独立分支 · ${gitSyncReport.wikiBranch || "rwiki-docs"}`,
+                                  `Branch · ${gitSyncReport.wikiBranch || "rwiki-docs"}`,
+                                )
+                              : gitSyncReport?.wikiStorage === "in-repo"
+                                ? tr("随代码仓库提交", "In-repo")
+                                : tr("仅保存在本地", "Local only")}
+                          </Text>
+                        </Pressable>
+
                         {/* 导出配置与执行 (修复旧版 .rwiki/export，支持按模块分发导出) */}
                         <Pressable
                           accessibilityRole="button"
@@ -6749,6 +7435,50 @@ export function WikiView({
         initialized={initialized}
         catalogPrefixes={catalogPrefixes}
         compositeSpace={activeCompositeSpace}
+      />
+
+      {/* Generic Git Wiki Storage & Sync Modal */}
+      <GitSyncModal
+        open={gitSyncModalOpen}
+        onOpenChange={setGitSyncModalOpen}
+        theme={theme}
+        rootPath={selectedRoot}
+        spaceName={activeSpaceName}
+        onSaved={refreshGitSyncViews}
+      />
+
+      {/* Wiki Git Version History Modal */}
+      <WikiSyncHistoryModal
+        open={syncHistoryModalOpen}
+        onOpenChange={setSyncHistoryModalOpen}
+        theme={theme}
+        rootPath={selectedRoot}
+      />
+
+      {/* Wiki Git Merge Conflict Resolution Modal */}
+      <WikiConflictModal
+        open={conflictModalOpen}
+        onOpenChange={setConflictModalOpen}
+        theme={theme}
+        rootPath={selectedRoot}
+        onTriggerUpdate={() =>
+          actionMutation.mutate({
+            action: "update",
+            language: activeLanguage,
+            createMissing: true,
+            evolveCatalog: true,
+          })
+        }
+        onAskAssistantMerge={() => {
+          setChatDrawerOpen(true);
+          toast.show(
+            tr(
+              "已打开右侧 Wiki 助手：可将冲突文档的 Ours/Theirs 内容粘贴或让助手读取后语义合并，再回到冲突面板确认写入",
+              "Opened Wiki Assistant: ask it to semantically merge the conflicted doc, then confirm and stage in the conflict panel",
+            ),
+            { variant: "info" },
+          );
+        }}
       />
 
       <InstallRwikiConfirmModal
