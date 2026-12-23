@@ -1,11 +1,13 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
 import {
   type AgentToolDefinition,
   defineAgentTool,
+  type PluginHandlerContext,
 } from "@getpaseo/plugin/server";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 import { z } from "zod";
 import type {
   WikiChatDiffLine,
