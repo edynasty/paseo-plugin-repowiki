@@ -7,6 +7,7 @@ import {
   isPaseoManagedRwikiConfig,
   isRwikiNoopOutput,
   parseEntryFrontmatterMeta,
+  resolveEffectiveLastAutoOk,
   resolveRelatedEntries,
   WikiJobManager,
 } from "./rwiki";
@@ -603,4 +604,48 @@ test("WikiJobManager continues draining past synchronous failures and cancelJob 
   assert.equal(cancelled, true);
   assert.deepEqual(manager.getQueuedEntries(base.jobKey), []);
   assert.equal(manager.getJob(base.jobKey)?.status, "cancelled");
+});
+
+test("resolveEffectiveLastAutoOk clears stale auto-update failure once a newer full update covers it", () => {
+  assert.equal(resolveEffectiveLastAutoOk(null), null);
+  assert.equal(resolveEffectiveLastAutoOk({ summary: {} }), null);
+  assert.equal(
+    resolveEffectiveLastAutoOk({
+      summary: { lastAuto: { ok: true, time: "2026-12-23T05:46:40Z" } },
+    }),
+    true,
+  );
+  // Newer full coverage update with zero pending events resolves earlier failure
+  assert.equal(
+    resolveEffectiveLastAutoOk({
+      summary: {
+        lastAuto: { ok: false, time: "2026-12-23T05:46:40Z" },
+        lastUpdate: { time: "2026-12-23T06:17:49Z" },
+      },
+      pendingEvents: 0,
+    }),
+    true,
+  );
+  // Pending events still remaining -> keep failure active
+  assert.equal(
+    resolveEffectiveLastAutoOk({
+      summary: {
+        lastAuto: { ok: false, time: "2026-12-23T05:46:40Z" },
+        lastUpdate: { time: "2026-12-23T06:17:49Z" },
+      },
+      pendingEvents: 1,
+    }),
+    false,
+  );
+  // Older lastUpdate does not resolve a newer auto-update failure
+  assert.equal(
+    resolveEffectiveLastAutoOk({
+      summary: {
+        lastAuto: { ok: false, time: "2026-12-23T06:17:49Z" },
+        lastUpdate: { time: "2026-12-23T05:46:40Z" },
+      },
+      pendingEvents: 0,
+    }),
+    false,
+  );
 });

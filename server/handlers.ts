@@ -120,6 +120,7 @@ import {
   installRwikiBinary,
   parseJsonSafe,
   redactSecrets,
+  resolveEffectiveLastAutoOk,
   resolveRelatedEntries,
   resolveRwikiBinary,
   scanKnowledgeEntryMeta,
@@ -613,6 +614,7 @@ export function createHandlers(
           summary?: {
             mode?: string;
             lastAuto?: { ok?: boolean; time?: string };
+            lastUpdate?: { time?: string };
           };
           autoUpdateConfigured?: boolean;
           autoRunning?: boolean;
@@ -643,10 +645,7 @@ export function createHandlers(
             typeof hooksJson?.pendingEvents === "number"
               ? hooksJson.pendingEvents
               : 0,
-          lastAutoOk:
-            typeof hooksJson?.summary?.lastAuto?.ok === "boolean"
-              ? hooksJson.summary.lastAuto.ok
-              : null,
+          lastAutoOk: resolveEffectiveLastAutoOk(hooksJson),
           lastAutoAt: hooksJson?.summary?.lastAuto?.time ?? null,
           customPrompt,
           updatedAt: null,
@@ -682,6 +681,7 @@ export function createHandlers(
         summary?: {
           mode?: string;
           lastAuto?: { ok?: boolean; time?: string };
+          lastUpdate?: { time?: string };
         };
         autoUpdateConfigured?: boolean;
         autoRunning?: boolean;
@@ -694,10 +694,7 @@ export function createHandlers(
         typeof hooksJson?.pendingEvents === "number"
           ? hooksJson.pendingEvents
           : 0;
-      const lastAutoOk =
-        typeof hooksJson?.summary?.lastAuto?.ok === "boolean"
-          ? hooksJson.summary.lastAuto.ok
-          : null;
+      const lastAutoOk = resolveEffectiveLastAutoOk(hooksJson);
       const lastAutoAt = hooksJson?.summary?.lastAuto?.time ?? null;
 
       const overviewJson = parseJsonSafe<{

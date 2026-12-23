@@ -186,6 +186,20 @@ export function WikiView({
   const [utilityView, setUtilityView] = useState<
     "none" | "triggers" | "logs" | "stats"
   >("none");
+  const [ackAutoFailureByRoot, setAckAutoFailureByRoot] = useState<
+    Record<string, string>
+  >(() => {
+    try {
+      const raw = globalThis.localStorage?.getItem("repowiki:ackAutoFail");
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, string>)
+        : {};
+    } catch {
+      return {};
+    }
+  });
   const logsOpen = utilityView === "logs";
   const triggersOpen = utilityView === "triggers";
   const statsOpen = utilityView === "stats";
@@ -579,6 +593,34 @@ export function WikiView({
   });
 
   const overview = overviewQuery.data;
+
+  const autoFailureSig =
+    overview?.lastAutoOk === false ? overview.lastAutoAt || "failed" : null;
+  const showAutoFailureAlert = Boolean(
+    autoFailureSig &&
+      selectedRoot &&
+      ackAutoFailureByRoot[selectedRoot] !== autoFailureSig,
+  );
+
+  // Opening the Trigger History panel acknowledges the currently displayed
+  // auto-update failure so the red toolbar badge clears once the user checks it.
+  // Any subsequent newer failure (different lastAutoAt) will re-trigger the badge.
+  useEffect(() => {
+    if (!triggersOpen || !selectedRoot || !autoFailureSig) return;
+    setAckAutoFailureByRoot((prev) => {
+      if (prev[selectedRoot] === autoFailureSig) return prev;
+      const next = { ...prev, [selectedRoot]: autoFailureSig };
+      try {
+        globalThis.localStorage?.setItem(
+          "repowiki:ackAutoFail",
+          JSON.stringify(next),
+        );
+      } catch {
+        // Ignore storage errors in restricted environments
+      }
+      return next;
+    });
+  }, [triggersOpen, selectedRoot, autoFailureSig]);
 
   const githubSyncQuery = useQuery({
     queryKey: ["repowiki", "github-sync-status", selectedRoot],
@@ -2295,7 +2337,7 @@ export function WikiView({
               borderWidth: 1,
               borderColor: triggersOpen
                 ? theme.colors.accent
-                : overview?.lastAutoOk === false
+                : showAutoFailureAlert
                   ? theme.colors.statusDanger
                   : theme.colors.border,
             }}
@@ -2306,7 +2348,7 @@ export function WikiView({
               color={
                 triggersOpen
                   ? theme.colors.accent
-                  : overview?.lastAutoOk === false
+                  : showAutoFailureAlert
                     ? theme.colors.statusDanger
                     : overview?.hooksAutoRunning
                       ? theme.colors.accent
@@ -2320,20 +2362,20 @@ export function WikiView({
                   fontWeight: triggersOpen ? "600" : "500",
                   color: triggersOpen
                     ? theme.colors.accent
-                    : overview?.lastAutoOk === false
+                    : showAutoFailureAlert
                       ? theme.colors.statusDanger
                       : theme.colors.foregroundMuted,
                 }}
               >
                 {overview?.hooksAutoRunning
                   ? tr("自动更新中", "Auto Running")
-                  : overview?.lastAutoOk === false
+                  : showAutoFailureAlert
                     ? tr("触发失败", "Auto Failed")
                     : tr("触发历史", "Triggers")}
               </Text>
             )}
             {(overview?.hooksAutoRunning ||
-              overview?.lastAutoOk === false ||
+              showAutoFailureAlert ||
               (overview?.hooksPendingEvents ?? 0) > 0) && (
               <View
                 style={{
@@ -2342,7 +2384,7 @@ export function WikiView({
                   borderRadius: 3,
                   backgroundColor: overview?.hooksAutoRunning
                     ? theme.colors.accent
-                    : overview?.lastAutoOk === false
+                    : showAutoFailureAlert
                       ? theme.colors.statusDanger
                       : theme.colors.statusWarning,
                 }}
@@ -6454,7 +6496,7 @@ export function WikiView({
                               name="History"
                               size={13}
                               color={
-                                overview?.lastAutoOk === false
+                                showAutoFailureAlert
                                   ? theme.colors.statusDanger
                                   : theme.colors.foregroundMuted
                               }
@@ -6472,7 +6514,7 @@ export function WikiView({
                             style={{
                               fontSize: 11.5,
                               color:
-                                overview?.lastAutoOk === false
+                                showAutoFailureAlert
                                   ? theme.colors.statusDanger
                                   : overview?.hooksAutoRunning
                                     ? theme.colors.accent
@@ -6481,7 +6523,7 @@ export function WikiView({
                           >
                             {overview?.hooksAutoRunning
                               ? tr("后台运行中", "Running")
-                              : overview?.lastAutoOk === false
+                              : showAutoFailureAlert
                                 ? tr("上次执行失败", "Last run failed")
                                 : (overview?.hooksPendingEvents ?? 0) > 0
                                   ? tr(

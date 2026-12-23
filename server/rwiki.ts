@@ -2364,6 +2364,41 @@ async function installViaGo(): Promise<{
   };
 }
 
+export interface HooksLastAutoInput {
+  summary?: {
+    lastAuto?: { ok?: boolean; time?: string };
+    lastUpdate?: { time?: string };
+  };
+  pendingEvents?: number;
+}
+
+/**
+ * Determine whether the last auto-update should still be reported as failing.
+ * If a later full coverage update/generate (lastUpdate.time >= lastAuto.time)
+ * succeeded with zero pending events, the earlier auto-update failure is
+ * already resolved and should no longer keep the failure badge lit.
+ */
+export function resolveEffectiveLastAutoOk(
+  hooksJson: HooksLastAutoInput | null | undefined,
+): boolean | null {
+  const rawOk = hooksJson?.summary?.lastAuto?.ok;
+  if (typeof rawOk !== "boolean") return null;
+  if (rawOk) return true;
+  const pending =
+    typeof hooksJson?.pendingEvents === "number" ? hooksJson.pendingEvents : 0;
+  if (pending > 0) return false;
+  const autoMs = Date.parse(hooksJson?.summary?.lastAuto?.time ?? "");
+  const updateMs = Date.parse(hooksJson?.summary?.lastUpdate?.time ?? "");
+  if (
+    Number.isFinite(autoMs) &&
+    Number.isFinite(updateMs) &&
+    updateMs >= autoMs
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function installRwikiBinary(
   method: "release" | "go" = "release",
 ): Promise<{
