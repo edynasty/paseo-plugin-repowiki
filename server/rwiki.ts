@@ -504,6 +504,13 @@ export async function getRwikiConfigPath(binPath: string): Promise<string> {
   return stdout.trim();
 }
 
+const PASEO_MANAGED_CONFIG_HEADER = "# Managed by Paseo RepoWiki plugin";
+
+export function isPaseoManagedRwikiConfig(content: string | null): boolean {
+  if (content === null) return true;
+  return content.trimStart().startsWith(PASEO_MANAGED_CONFIG_HEADER);
+}
+
 let configSyncChain: Promise<unknown> = Promise.resolve();
 
 export function syncSettingsToRwikiConfig(
@@ -514,6 +521,49 @@ export function syncSettingsToRwikiConfig(
     .then(() => syncSettingsToRwikiConfigInternal(settings));
   configSyncChain = next;
   return next;
+}
+
+/**
+ * Safely reconciles `~/.config/rwiki/config.yaml` on plugin startup when the file
+ * is missing or already managed by Paseo RepoWiki plugin (never silently overwrites
+ * a user-authored custom `config.yaml`).
+ */
+export async function syncManagedRwikiConfigIfNeeded(
+  settings: RepoWikiSettingsValues,
+): Promise<{ ok: boolean; synced: boolean; configPath: string; message: string }> {
+  if (!settings.syncToRwikiConfig || settings.executorMode === "rwiki-config") {
+    return { ok: true, synced: false, configPath: "", message: "sync skipped" };
+  }
+  const bin = await resolveRwikiBinary(settings.rwikiPath);
+  if (!bin.available) {
+    return { ok: false, synced: false, configPath: "", message: "rwiki not found" };
+  }
+  const configPath = await getRwikiConfigPath(bin.path);
+  if (!configPath) {
+    return { ok: false, synced: false, configPath: "", message: "no config path" };
+  }
+  let existing: string | null = null;
+  try {
+    const st = await fs.lstat(configPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { ok: true, synced: false, configPath, message: "non-regular file skipped" };
+    }
+    existing = await fs.readFile(configPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      return { ok: false, synced: false, configPath, message: "cannot read config" };
+    }
+  }
+  if (!isPaseoManagedRwikiConfig(existing)) {
+    return {
+      ok: true,
+      synced: false,
+      configPath,
+      message: "preserving user-authored rwiki config.yaml",
+    };
+  }
+  const res = await syncSettingsToRwikiConfig(settings);
+  return { ...res, synced: res.ok };
 }
 
 async function syncSettingsToRwikiConfigInternal(

@@ -4,6 +4,7 @@ import {
   buildRwikiConfigYaml,
   decideSingleEntryPlanStrategy,
   getDefaultSettings,
+  isPaseoManagedRwikiConfig,
   isRwikiNoopOutput,
   parseEntryFrontmatterMeta,
   resolveRelatedEntries,
@@ -55,6 +56,20 @@ test("buildRwikiConfigYaml preserves explicit maxTokens and leaves Direct API de
   const apiYaml = buildRwikiConfigYaml(apiDefault);
   assert.doesNotMatch(apiYaml, /^budget:/m);
   assert.doesNotMatch(apiYaml, /max_tokens:/);
+});
+
+test("isPaseoManagedRwikiConfig distinguishes missing/Paseo-managed configs from hand-authored files", () => {
+  assert.equal(isPaseoManagedRwikiConfig(null), true);
+  assert.equal(
+    isPaseoManagedRwikiConfig(
+      "# Managed by Paseo RepoWiki plugin (API keys are never written to this file).\nversion: 1\n",
+    ),
+    true,
+  );
+  assert.equal(
+    isPaseoManagedRwikiConfig("version: 1\ndefault_executor: custom\n"),
+    false,
+  );
 });
 
 test("decideSingleEntryPlanStrategy uses progressive mode when onlyId is in catalog_order", () => {

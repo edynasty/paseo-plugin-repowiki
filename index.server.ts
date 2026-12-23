@@ -68,6 +68,7 @@ import {
 } from "./server/git-sync";
 import {
   getDefaultSettings,
+  syncManagedRwikiConfigIfNeeded,
   syncSettingsToRwikiConfig,
   WikiJobManager,
 } from "./server/rwiki";
@@ -186,14 +187,26 @@ export default function contribute(server: PluginServerContext) {
     return state.status === "ready" ? state.values : getDefaultSettings();
   }, jobManager);
 
-  // Do not silently overwrite ~/.config/rwiki/config.yaml on initial plugin startup;
-  // only sync when the user changes executor-related settings after initial hydration.
+  // On initial hydration, reconcile ~/.config/rwiki/config.yaml only if it is
+  // missing or already carries Paseo's managed header (so stale presets like
+  // default "codex" never linger for background git hooks while preserving
+  // hand-authored user configs). On subsequent setting changes, sync normally.
   let lastSyncedExecutorFingerprint: string | null = null;
   const unsubscribeSettings = settings.subscribe(async (next) => {
     if (next.status !== "ready") return;
     const fingerprint = getExecutorSettingsFingerprint(next.values);
     if (lastSyncedExecutorFingerprint === null) {
       lastSyncedExecutorFingerprint = fingerprint;
+      try {
+        const res = await syncManagedRwikiConfigIfNeeded(next.values);
+        if (!res.ok) {
+          console.error(`[paseo-plugin-repowiki] startup config sync warning: ${res.message}`);
+        }
+      } catch (err) {
+        console.error(
+          `[paseo-plugin-repowiki] startup config sync error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       return;
     }
     if (fingerprint === lastSyncedExecutorFingerprint) return;

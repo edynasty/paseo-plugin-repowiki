@@ -1543,6 +1543,14 @@ export function createHandlers(
         }
       }
 
+      if (
+        input.enabled &&
+        settings.syncToRwikiConfig &&
+        settings.executorMode !== "rwiki-config"
+      ) {
+        await syncSettingsToRwikiConfig(settings).catch(() => {});
+      }
+
       const args = input.enabled
         ? ["-C", input.rootPath, "hooks", "install", "--mode", input.mode ?? "auto"]
         : ["-C", input.rootPath, "hooks", "uninstall"];
@@ -1822,6 +1830,13 @@ export function createHandlers(
           alreadyRunning: false,
           message: `未检测到 rwiki CLI (${bin.path})`,
         };
+      }
+
+      if (
+        settings.syncToRwikiConfig &&
+        settings.executorMode !== "rwiki-config"
+      ) {
+        await syncSettingsToRwikiConfig(settings).catch(() => {});
       }
 
       const args = ["-C", input.rootPath, "--json", "hooks", "trigger"];
@@ -2232,6 +2247,13 @@ export function createHandlers(
       input: RpcInput<typeof wikiGitSyncConfigSaveRpc>,
     ): Promise<RpcOutput<typeof wikiGitSyncConfigSaveRpc>> {
       const currentSettings = await readCurrentSettings(settingsHandle);
+      if (
+        input.applyHooks !== false &&
+        currentSettings.syncToRwikiConfig &&
+        currentSettings.executorMode !== "rwiki-config"
+      ) {
+        await syncSettingsToRwikiConfig(currentSettings).catch(() => {});
+      }
       return saveGitSyncConfig(input.rootPath, input.config, {
         applyHooks: input.applyHooks,
         rwikiPath: currentSettings.rwikiPath,
@@ -2278,6 +2300,13 @@ export function createHandlers(
       input: RpcInput<typeof wikiGitSyncRunRpc>,
     ): Promise<RpcOutput<typeof wikiGitSyncRunRpc>> {
       const currentSettings = await readCurrentSettings(settingsHandle);
+      if (
+        !input.dryRun &&
+        currentSettings.syncToRwikiConfig &&
+        currentSettings.executorMode !== "rwiki-config"
+      ) {
+        await syncSettingsToRwikiConfig(currentSettings).catch(() => {});
+      }
       return runGitSyncOrchestrate(input.rootPath, {
         dryRun: input.dryRun,
         rwikiPath: currentSettings.rwikiPath,
@@ -2307,6 +2336,13 @@ export function createHandlers(
       input: RpcInput<typeof wikiGitSyncPreviewRpc>,
     ): Promise<RpcOutput<typeof wikiGitSyncPreviewRpc>> {
       const currentSettings = await readCurrentSettings(settingsHandle);
+      if (
+        input.action === "generate" &&
+        currentSettings.syncToRwikiConfig &&
+        currentSettings.executorMode !== "rwiki-config"
+      ) {
+        await syncSettingsToRwikiConfig(currentSettings).catch(() => {});
+      }
       return runGitSyncPreview(input.rootPath, input.action, {
         rwikiPath: currentSettings.rwikiPath,
       });
