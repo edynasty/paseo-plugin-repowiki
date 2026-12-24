@@ -6,11 +6,13 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import { parseGithubRemoteUrl } from "./github-wiki-sync";
 import { buildAugmentedEnv } from "./rwiki";
+import type { WikiPushTrigger } from "../shared/rpc";
 import {
   assertConfinedNoSymlinkPath,
   getGithubWikiSyncRecord,
   isExistingDirectory,
   recordGithubPagesPublishResult,
+  recordPushHistory,
 } from "./workspace-registry";
 
 const execFileAsync = promisify(execFile);
@@ -2855,7 +2857,7 @@ const pagesPublishLocks = new Map<string, Promise<unknown>>();
 
 export function publishGithubPagesNow(
   rootPath: string,
-  options?: { branch?: string },
+  options?: { branch?: string; trigger?: WikiPushTrigger; runId?: string | null },
 ): Promise<GithubPagesPublishResult> {
   const key = path.resolve(rootPath);
   const prev = pagesPublishLocks.get(key) ?? Promise.resolve();
@@ -2868,8 +2870,11 @@ export function publishGithubPagesNow(
 
 async function publishGithubPagesNowInternal(
   rootPath: string,
-  options?: { branch?: string },
+  options?: { branch?: string; trigger?: WikiPushTrigger; runId?: string | null },
 ): Promise<GithubPagesPublishResult> {
+  const startedAt = Date.now();
+  const trigger: WikiPushTrigger = options?.trigger ?? "manual";
+  const runId = options?.runId ?? null;
   const pagesBranch =
     sanitizeBranchName(options?.branch || DEFAULT_PAGES_BRANCH) ||
     DEFAULT_PAGES_BRANCH;
@@ -2877,6 +2882,19 @@ async function publishGithubPagesNowInternal(
 
   if (!status.isGitRepo || !status.isGithubRemote) {
     const msg = "当前目录不是 GitHub 仓库，无法发布到 GitHub Pages。";
+    await recordPushHistory(rootPath, {
+      target: "github-pages",
+      trigger,
+      ok: false,
+      changed: false,
+      pages: 0,
+      branch: pagesBranch,
+      commit: null,
+      url: null,
+      runId,
+      durationMs: Date.now() - startedAt,
+      message: msg,
+    }).catch(() => {});
     return {
       ok: false,
       changed: false,
@@ -2890,6 +2908,19 @@ async function publishGithubPagesNowInternal(
 
   if (!status.hasKnowledge) {
     const msg = "当前仓库尚无 .rwiki/knowledge 知识条目，请先生成 Wiki。";
+    await recordPushHistory(rootPath, {
+      target: "github-pages",
+      trigger,
+      ok: false,
+      changed: false,
+      pages: 0,
+      branch: pagesBranch,
+      commit: null,
+      url: status.pagesUrl || null,
+      runId,
+      durationMs: Date.now() - startedAt,
+      message: msg,
+    }).catch(() => {});
     return {
       ok: false,
       changed: false,
@@ -2954,6 +2985,12 @@ async function publishGithubPagesNowInternal(
           url: status.pagesUrl || null,
           message: msg,
           pages: 0,
+          changed: false,
+          trigger,
+          branch: pagesBranch,
+          commit: null,
+          runId,
+          durationMs: Date.now() - startedAt,
         });
         return {
           ok: false,
@@ -2976,6 +3013,7 @@ async function publishGithubPagesNowInternal(
 
     const statusRes = await runCmd("git", repoDir, ["status", "--porcelain"], 8_000);
     let changed = Boolean(statusRes.stdout.trim());
+    let pushedCommit: string | null = null;
 
     if (changed) {
       const nameRes = await runCmd("git", rootPath, ["config", "user.name"], 5_000);
@@ -2997,6 +3035,12 @@ async function publishGithubPagesNowInternal(
           url: status.pagesUrl || null,
           message: msg,
           pages: rendered.pages,
+          changed: false,
+          trigger,
+          branch: pagesBranch,
+          commit: null,
+          runId,
+          durationMs: Date.now() - startedAt,
         });
         return {
           ok: false,
@@ -3022,6 +3066,12 @@ async function publishGithubPagesNowInternal(
           url: status.pagesUrl || null,
           message: msg,
           pages: rendered.pages,
+          changed: false,
+          trigger,
+          branch: pagesBranch,
+          commit: null,
+          runId,
+          durationMs: Date.now() - startedAt,
         });
         return {
           ok: false,
@@ -3032,6 +3082,10 @@ async function publishGithubPagesNowInternal(
           alreadyEnabled: false,
           message: msg,
         };
+      }
+      const pushedShaRes = await runCmd("git", repoDir, ["rev-parse", "HEAD"], 5_000);
+      if (pushedShaRes.ok && pushedShaRes.stdout) {
+        pushedCommit = pushedShaRes.stdout;
       }
     }
 
@@ -3112,6 +3166,12 @@ async function publishGithubPagesNowInternal(
       url: finalUrl,
       message: msg,
       pages: rendered.pages,
+      changed,
+      trigger,
+      branch: pagesBranch,
+      commit: pushedCommit,
+      runId,
+      durationMs: Date.now() - startedAt,
     });
 
     return {

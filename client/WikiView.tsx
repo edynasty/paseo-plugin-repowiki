@@ -61,11 +61,15 @@ import { formatDateTime } from "./format";
 import { GitSyncModal } from "./GitSyncModal";
 import { useUiLocale } from "./i18n";
 import { InstallRwikiConfirmModal } from "./InstallRwikiConfirmModal";
-import { TriggerHistoryPanel } from "./TriggerHistoryPanel";
+import {
+  TriggerHistoryPanel,
+  type TriggerHistoryTab,
+} from "./TriggerHistoryPanel";
 import { WikiChatDrawer } from "./WikiChatDrawer";
 import { WikiConflictModal } from "./WikiConflictModal";
 import { WikiLobby } from "./WikiLobby";
 import { WikiReader, WikiTabBar, type WikiTab } from "./WikiReader";
+import { WikiRunLogsPanel } from "./WikiRunLogsPanel";
 import { WikiStatsPanel } from "./WikiStatsPanel";
 import { WikiSyncHistoryModal } from "./WikiSyncHistoryModal";
 import { flattenWikiTreeEntries, WikiTree } from "./WikiTree";
@@ -186,6 +190,10 @@ export function WikiView({
   const [utilityView, setUtilityView] = useState<
     "none" | "triggers" | "logs" | "stats"
   >("none");
+  const [triggerHistoryTab, setTriggerHistoryTab] =
+    useState<TriggerHistoryTab>("runs");
+  const [triggerHistoryTabSeq, setTriggerHistoryTabSeq] = useState(0);
+  const [selectedLogRunId, setSelectedLogRunId] = useState<string>("latest");
   const [ackAutoFailureByRoot, setAckAutoFailureByRoot] = useState<
     Record<string, string>
   >(() => {
@@ -208,7 +216,9 @@ export function WikiView({
     setMoreActionsOpen(false);
     setMobileShowDetail(true);
   }, []);
-  const openTriggersView = useCallback(() => {
+  const openTriggersView = useCallback((tab: TriggerHistoryTab = "runs") => {
+    setTriggerHistoryTab(tab);
+    setTriggerHistoryTabSeq((n) => n + 1);
     setUtilityView("triggers");
     setMoreActionsOpen(false);
     setMobileShowDetail(true);
@@ -655,9 +665,6 @@ export function WikiView({
   const githubSyncPushMutation = useMutation({
     mutationFn: () => pushGithubSync({ rootPath: selectedRoot }),
     onSuccess: (res) => {
-      void queryClient.invalidateQueries({
-        queryKey: ["repowiki", "github-sync-status", selectedRoot],
-      });
       if (!res.ok) {
         toast.error(res.message);
         return;
@@ -666,6 +673,14 @@ export function WikiView({
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "github-sync-status", selectedRoot],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "trigger-history", selectedRoot],
+      });
     },
   });
 
@@ -748,6 +763,11 @@ export function WikiView({
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
     },
+    onSettled: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "trigger-history", selectedRoot],
+      });
+    },
   });
 
   const gitSyncRunMutation = useMutation({
@@ -762,6 +782,11 @@ export function WikiView({
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "trigger-history", selectedRoot],
+      });
     },
   });
 
@@ -790,9 +815,6 @@ export function WikiView({
   const githubPagesPublishMutation = useMutation({
     mutationFn: () => publishGithubPages({ rootPath: selectedRoot }),
     onSuccess: (res) => {
-      void queryClient.invalidateQueries({
-        queryKey: ["repowiki", "github-pages-status", selectedRoot],
-      });
       if (!res.ok) {
         toast.error(res.message);
         return;
@@ -801,6 +823,14 @@ export function WikiView({
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : String(err));
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "github-pages-status", selectedRoot],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["repowiki", "trigger-history", selectedRoot],
+      });
     },
   });
 
@@ -902,12 +932,20 @@ export function WikiView({
   };
 
   const jobQuery = useQuery({
-    queryKey: ["repowiki", "job", selectedRoot, activeLanguage, logsOpen],
+    queryKey: [
+      "repowiki",
+      "job",
+      selectedRoot,
+      activeLanguage,
+      logsOpen,
+      logsOpen ? selectedLogRunId : "",
+    ],
     queryFn: () =>
       fetchJobStatus({
         rootPath: selectedRoot,
         language: activeLanguage,
         includeRunLogs: logsOpen,
+        ...(logsOpen ? { logRunId: selectedLogRunId } : {}),
       }),
     enabled: Boolean(selectedRoot),
     refetchInterval: (query) => {
@@ -941,6 +979,7 @@ export function WikiView({
   const lastSeenCompletedAtRef = useRef<string | null>(null);
   useEffect(() => {
     lastSeenCompletedAtRef.current = null;
+    setSelectedLogRunId("latest");
   }, [selectedRoot, activeLanguage]);
   useEffect(() => {
     if (!lastCompletedAt) return;
@@ -2315,11 +2354,17 @@ export function WikiView({
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={tr("自动更新触发历史", "Auto-Update Trigger History")}
+            accessibilityLabel={tr("自动更新触发与推送历史", "Trigger & Push History")}
             onPress={() =>
               setUtilityView((v) => {
                 const next = v === "triggers" ? "none" : "triggers";
-                if (next !== "none") setMobileShowDetail(true);
+                if (next !== "none") {
+                  if (showAutoFailureAlert) {
+                    setTriggerHistoryTab("runs");
+                    setTriggerHistoryTabSeq((n) => n + 1);
+                  }
+                  setMobileShowDetail(true);
+                }
                 return next;
               })
             }
@@ -3883,6 +3928,23 @@ export function WikiView({
               <Pressable
                 onPress={() => {
                   setSyncMenuOpen(false);
+                  openTriggersView("pushes");
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
+                  {tr("推送历史", "Push History")}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  setSyncMenuOpen(false);
                   setConflictModalOpen(true);
                 }}
                 style={{
@@ -4561,289 +4623,36 @@ export function WikiView({
                   theme={theme}
                   rootPath={selectedRoot}
                   projectName={activeSpaceName}
+                  initialTab={triggerHistoryTab}
+                  tabRequestSeq={triggerHistoryTabSeq}
                   onBack={() => setUtilityView("none")}
                 />
               ) : utilityView === "logs" ? (
-                <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      paddingHorizontal: 18,
-                      paddingVertical: 11,
-                      borderBottomWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface1,
-                      gap: 10,
-                    }}
-                  >
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 10,
-                        flex: 1,
-                        minWidth: 0,
-                      }}
-                    >
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={tr("返回 Wiki", "Back to Wiki")}
-                        onPress={() => setUtilityView("none")}
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 4,
-                          paddingHorizontal: 8,
-                          paddingVertical: 5,
-                          borderRadius: 6,
-                          borderWidth: 1,
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface0,
-                        }}
-                      >
-                        <Icon
-                          name="ArrowLeft"
-                          size={13}
-                          color={theme.colors.foreground}
-                        />
-                        <Text
-                          style={{
-                            fontSize: 12,
-                            fontWeight: "500",
-                            color: theme.colors.foreground,
-                          }}
-                        >
-                          {tr("返回", "Back")}
-                        </Text>
-                      </Pressable>
-                      <Icon
-                        name="Terminal"
-                        size={15}
-                        color={theme.colors.accent}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          fontSize: 14,
-                          fontWeight: "600",
-                          color: theme.colors.foreground,
-                        }}
-                      >
-                        {tr("Repo Wiki 运行日志", "Repo Wiki Run Logs")}
-                      </Text>
-                    </View>
-
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={tr("刷新运行日志", "Refresh Run Logs")}
-                      onPress={() => {
-                        void jobQuery.refetch();
-                        void overviewQuery.refetch();
-                      }}
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 5,
-                        paddingHorizontal: 9,
-                        paddingVertical: 5,
-                        borderRadius: 6,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                      }}
-                    >
-                      <Icon
-                        name="RefreshCw"
-                        size={12}
-                        color={theme.colors.foregroundMuted}
-                      />
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          color: theme.colors.foreground,
-                        }}
-                      >
-                        {tr("刷新", "Refresh")}
-                      </Text>
-                    </Pressable>
-                  </View>
-
-                  <ScrollView
-                    style={{ flex: 1 }}
-                    contentContainerStyle={{
-                      padding: 18,
-                      gap: 14,
-                      maxWidth: 960,
-                    }}
-                  >
-                    {activeJob && (
-                      <View
-                        style={{
-                          padding: 12,
-                          borderRadius: 8,
-                          borderWidth: 1,
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface1,
-                          gap: 6,
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 13,
-                            fontWeight: "600",
-                            color: theme.colors.foreground,
-                          }}
-                        >
-                          {tr(
-                            `最近任务：rwiki ${activeJob.action}（${activeJob.status}）`,
-                            `Latest Job: rwiki ${activeJob.action} (${activeJob.status})`,
-                          )}
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: 12,
-                            color: theme.colors.foregroundMuted,
-                          }}
-                        >
-                          {activeJob.summary}
-                        </Text>
-                        {activeJob.outputTail ? (
-                          <Text
-                            selectable
-                            style={{
-                              fontSize: 11.5,
-                              color: theme.colors.foreground,
-                              fontFamily: "monospace",
-                            }}
-                          >
-                            {activeJob.outputTail}
-                          </Text>
-                        ) : null}
-                      </View>
-                    )}
-
-                    <View style={{ gap: 6 }}>
-                      <Text
-                        style={{
-                          fontSize: 13,
-                          fontWeight: "600",
-                          color: theme.colors.foreground,
-                        }}
-                      >
-                        {tr(
-                          "历史运行记录（.rwiki/runs）",
-                          "Run History (.rwiki/runs)",
-                        )}
-                      </Text>
-                      {(overview?.runs.length ?? 0) === 0 ? (
-                        <Text
-                          style={{
-                            fontSize: 12,
-                            color: theme.colors.foregroundMuted,
-                          }}
-                        >
-                          {tr("暂无历史运行记录", "No historical runs yet")}
-                        </Text>
-                      ) : (
-                        overview!.runs.map((run) => (
-                          <View
-                            key={run.id}
-                            style={{
-                              padding: 10,
-                              borderRadius: 8,
-                              borderWidth: 1,
-                              borderColor: theme.colors.border,
-                              backgroundColor: theme.colors.surface1,
-                              flexDirection: "row",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              gap: 8,
-                            }}
-                          >
-                            <View style={{ flex: 1, gap: 2 }}>
-                              <Text
-                                style={{
-                                  fontSize: 12.5,
-                                  fontWeight: "600",
-                                  color: theme.colors.foreground,
-                                }}
-                              >
-                                {run.command || "run"} · {run.id}
-                              </Text>
-                              <Text
-                                style={{
-                                  fontSize: 11,
-                                  color: theme.colors.foregroundMuted,
-                                }}
-                              >
-                                {run.executor || "-"}
-                                {run.model ? ` / ${run.model}` : ""} ·{" "}
-                                {formatDateTime(run.startedAt, locale) ||
-                                  run.startedAt ||
-                                  ""}
-                              </Text>
-                            </View>
-                            <Text
-                              style={{
-                                fontSize: 11.5,
-                                fontWeight: "600",
-                                color:
-                                  run.status === "succeeded" ||
-                                  run.status === "ok"
-                                    ? theme.colors.statusSuccess
-                                    : run.status === "failed"
-                                      ? theme.colors.statusDanger
-                                      : theme.colors.foregroundMuted,
-                              }}
-                            >
-                              {run.status || "unknown"}
-                            </Text>
-                          </View>
-                        ))
-                      )}
-                    </View>
-
-                    {(jobQuery.data?.latestRunLogs.length ?? 0) > 0 && (
-                      <View style={{ gap: 6 }}>
-                        <Text
-                          style={{
-                            fontSize: 13,
-                            fontWeight: "600",
-                            color: theme.colors.foreground,
-                          }}
-                        >
-                          {tr("最新运行事件日志", "Latest Run Event Logs")}
-                        </Text>
-                        <View
-                          style={{
-                            padding: 10,
-                            borderRadius: 8,
-                            borderWidth: 1,
-                            borderColor: theme.colors.border,
-                            backgroundColor: theme.colors.surface1,
-                            gap: 4,
-                          }}
-                        >
-                          {jobQuery.data!.latestRunLogs.map((line, i) => (
-                            <Text
-                              key={i}
-                              selectable
-                              style={{
-                                fontSize: 11,
-                                color: theme.colors.foregroundMuted,
-                                fontFamily: "monospace",
-                              }}
-                            >
-                              {line}
-                            </Text>
-                          ))}
-                        </View>
-                      </View>
-                    )}
-                  </ScrollView>
-                </View>
+                <WikiRunLogsPanel
+                  theme={theme}
+                  compact={compact}
+                  locale={locale}
+                  activeJob={activeJob}
+                  progress={progress}
+                  runs={overview?.runs ?? []}
+                  selectedRunId={selectedLogRunId}
+                  onSelectRunId={setSelectedLogRunId}
+                  latestRunId={jobQuery.data?.latestRunId}
+                  events={jobQuery.data?.latestRunEvents ?? []}
+                  totalEvents={jobQuery.data?.latestRunTotalEvents}
+                  serverUtcOffsetMinutes={jobQuery.data?.serverUtcOffsetMinutes}
+                  rawFallbackLines={jobQuery.data?.latestRunLogs ?? []}
+                  isRefreshing={jobQuery.isFetching}
+                  onRefresh={() => {
+                    void jobQuery.refetch();
+                    void overviewQuery.refetch();
+                  }}
+                  onBack={() => setUtilityView("none")}
+                  onOpenEntry={(entryId) => {
+                    setUtilityView("none");
+                    handleOpenEntry(entryId);
+                  }}
+                />
               ) : selectedEntryId === "" ? (
                 /* Qoder Screen 2, 3, 4, 5: Centered Repo Wiki 概览 (Live Progressive Generation Card OR Ready Overview) */
                 <View style={{ flex: 1 }}>
@@ -6178,6 +5987,42 @@ export function WikiView({
                                   : tr("手动推送 Wiki", "Push to Wiki")}
                               </Text>
                             </Pressable>
+
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={tr(
+                                "查看推送历史",
+                                "View Push History",
+                              )}
+                              onPress={() => openTriggersView("pushes")}
+                              style={{
+                                paddingVertical: 8,
+                                paddingHorizontal: 11,
+                                borderRadius: 8,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                gap: 5,
+                              }}
+                            >
+                              <Icon
+                                name="History"
+                                size={13}
+                                color={theme.colors.foregroundMuted}
+                              />
+                              <Text
+                                style={{
+                                  fontSize: 12.5,
+                                  fontWeight: "500",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {tr("推送历史", "Push History")}
+                              </Text>
+                            </Pressable>
                           </View>
 
                           {githubPagesQuery.data.lastPublishAt && (
@@ -6482,7 +6327,7 @@ export function WikiView({
                         <Pressable
                           accessibilityRole="button"
                           accessibilityLabel={tr("查看自动更新触发历史", "View Auto-Update Trigger History")}
-                          onPress={openTriggersView}
+                          onPress={() => openTriggersView("runs")}
                           style={{
                             flexDirection: "row",
                             alignItems: "center",
@@ -6809,6 +6654,33 @@ export function WikiView({
                                     : tr("生成 Pages 工作流", "Setup Pages CI")}
                               </Text>
                             </Pressable>
+
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={tr(
+                                "查看推送历史",
+                                "View Push History",
+                              )}
+                              onPress={() => openTriggersView("pushes")}
+                              style={{
+                                paddingHorizontal: 10,
+                                paddingVertical: 5,
+                                borderRadius: 6,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface2,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: "600",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {tr("推送历史", "Push History")}
+                              </Text>
+                            </Pressable>
                           </View>
                         </View>
 
@@ -7098,6 +6970,33 @@ export function WikiView({
                                   : githubSyncQuery.data?.workflowExists
                                     ? tr("更新 Actions 工作流", "Update Actions")
                                     : tr("生成 Actions 工作流", "Setup Actions")}
+                              </Text>
+                            </Pressable>
+
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={tr(
+                                "查看推送历史",
+                                "View Push History",
+                              )}
+                              onPress={() => openTriggersView("pushes")}
+                              style={{
+                                paddingHorizontal: 10,
+                                paddingVertical: 5,
+                                borderRadius: 6,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface2,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: "600",
+                                  color: theme.colors.foreground,
+                                }}
+                              >
+                                {tr("推送历史", "Push History")}
                               </Text>
                             </Pressable>
                           </View>

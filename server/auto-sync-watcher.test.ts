@@ -7,8 +7,10 @@ import { HookAutoSyncWatcher } from "./auto-sync-watcher";
 import { resolveRwikiStateDir } from "./stats";
 import {
   getGithubWikiSyncRecord,
+  getPushHistory,
   recordGithubPagesPublishResult,
   recordGithubWikiPushResult,
+  recordPushHistory,
   setGithubPagesAutoPublish,
   setGithubWikiAutoPush,
   setWorkspaceIgnored,
@@ -341,5 +343,100 @@ test("skips ignored workspaces and symlinked auto.json, and baselines old run wh
     });
     await watcher.scanOnce();
     assert.equal(calls, 1);
+  });
+});
+
+test("pushHistory backfills legacy lastPushAt/lastPagesAt without losing them on new pushes, caps at 50, and forwards hook runId", async () => {
+  await withIsolatedEnv(async ({ repoDir }) => {
+    await setGithubWikiAutoPush(repoDir, true);
+    const regPath = path.join(
+      process.env.RWIKI_PLUGIN_DATA_DIR!,
+      "workspaces-registry.json",
+    );
+    const reg = JSON.parse(await fs.readFile(regPath, "utf8"));
+    const canonical = await fs.realpath(repoDir);
+    reg.githubWikiSync[canonical] = {
+      ...reg.githubWikiSync[canonical],
+      lastPushAt: "2026-12-23T07:15:42.999Z",
+      lastPushOk: true,
+      lastPushMessage: "GitHub Wiki 已是最新（共 77 篇，无内容变更）",
+      lastPushPages: 77,
+      lastPagesAt: "2026-12-23T07:15:46.087Z",
+      lastPagesOk: true,
+      lastPagesUrl: "https://example.github.io/repo/",
+      lastPagesMessage: "GitHub Pages 已发布",
+      lastPagesCount: 77,
+    };
+    delete reg.pushHistory;
+    await fs.writeFile(regPath, JSON.stringify(reg, null, 2), "utf8");
+
+    // 1. Legacy read-only backfill returns newest first.
+    const seeded = await getPushHistory(repoDir);
+    assert.equal(seeded.length, 2);
+    assert.equal(seeded[0].target, "github-pages");
+    assert.equal(seeded[0].pages, 77);
+    assert.equal(seeded[1].target, "github-wiki");
+
+    // 2. Watcher forwards runId to push callback and preserves legacy records when prepending.
+    await writeAutoJson(repoDir, {
+      time: "2026-12-23T08:00:00.000Z",
+      durationSeconds: 12,
+      ok: true,
+      run: "20261223T080000Z-run01",
+      published: 3,
+      failed: 0,
+    });
+    const observedRunIds: Array<string | undefined> = [];
+    const watcher = new HookAutoSyncWatcher({
+      pushWiki: async (root, meta) => {
+        observedRunIds.push(meta?.runId);
+        await recordGithubWikiPushResult(root, {
+          ok: true,
+          changed: true,
+          trigger: "auto-hook",
+          runId: meta?.runId ?? null,
+          commit: "1234567890abcdef",
+          pages: 78,
+          durationMs: 1450,
+          message: "已推送 78 篇 Wiki 到 GitHub Wiki",
+        });
+        return { ok: true, message: "ok" };
+      },
+    });
+    await watcher.scanOnce();
+    assert.deepEqual(observedRunIds, ["20261223T080000Z-run01"]);
+
+    const afterHook = await getPushHistory(repoDir);
+    assert.equal(afterHook.length, 3);
+    assert.equal(afterHook[0].target, "github-wiki");
+    assert.equal(afterHook[0].trigger, "auto-hook");
+    assert.equal(afterHook[0].changed, true);
+    assert.equal(afterHook[0].runId, "20261223T080000Z-run01");
+    assert.equal(afterHook[0].commit, "1234567890abcdef");
+    assert.equal(afterHook[0].durationMs, 1450);
+    // Legacy entries preserved in order without duplication.
+    assert.equal(afterHook[1].time, "2026-12-23T07:15:46.087Z");
+    assert.equal(afterHook[2].time, "2026-12-23T07:15:42.999Z");
+
+    // 3. Generic Git sync pushes are recorded and history is capped at 50 entries.
+    for (let i = 0; i < 55; i++) {
+      await recordPushHistory(repoDir, {
+        target: "git-sync",
+        trigger: "manual",
+        ok: i % 2 === 0,
+        changed: i % 2 === 0,
+        pages: i,
+        branch: "rwiki-docs",
+        commit: i % 2 === 0 ? `abcdef${i}` : null,
+        message: `push #${i}`,
+      });
+    }
+    const capped = await getPushHistory(repoDir, 100);
+    assert.equal(capped.length, 50);
+    assert.equal(capped[0].target, "git-sync");
+    assert.equal(capped[0].branch, "rwiki-docs");
+    assert.equal(capped[0].message, "push #54");
+    assert.equal(capped[0].ok, true);
+    assert.equal(capped[1].ok, false);
   });
 });

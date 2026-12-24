@@ -24,8 +24,14 @@ interface ParsedAutoResult {
 }
 
 export interface HookAutoSyncWatcherOptions {
-  pushWiki?: (rootPath: string) => Promise<{ ok: boolean; message: string }>;
-  publishPages?: (rootPath: string) => Promise<{ ok: boolean; message: string }>;
+  pushWiki?: (
+    rootPath: string,
+    meta?: { runId?: string },
+  ) => Promise<{ ok: boolean; message: string }>;
+  publishPages?: (
+    rootPath: string,
+    meta?: { runId?: string },
+  ) => Promise<{ ok: boolean; message: string }>;
   gitSyncPull?: (rootPath: string) => Promise<{ ok: boolean; message: string }>;
   gitSyncOrchestrate?: (
     rootPath: string,
@@ -117,9 +123,11 @@ async function isExistingDir(dirPath: string): Promise<boolean> {
 export class HookAutoSyncWatcher {
   private readonly pushWiki: (
     rootPath: string,
+    meta?: { runId?: string },
   ) => Promise<{ ok: boolean; message: string }>;
   private readonly publishPages: (
     rootPath: string,
+    meta?: { runId?: string },
   ) => Promise<{ ok: boolean; message: string }>;
   private readonly gitSyncPull: (
     rootPath: string,
@@ -140,14 +148,26 @@ export class HookAutoSyncWatcher {
   private readonly lastGenericSyncAt = new Map<string, number>();
 
   constructor(options?: HookAutoSyncWatcherOptions) {
-    this.pushWiki = options?.pushWiki ?? ((rootPath) => pushGithubWikiNow(rootPath));
+    this.pushWiki =
+      options?.pushWiki ??
+      ((rootPath, meta) =>
+        pushGithubWikiNow(rootPath, {
+          trigger: "auto-hook",
+          runId: meta?.runId ?? null,
+        }));
     this.publishPages =
-      options?.publishPages ?? ((rootPath) => publishGithubPagesNow(rootPath));
+      options?.publishPages ??
+      ((rootPath, meta) =>
+        publishGithubPagesNow(rootPath, {
+          trigger: "auto-hook",
+          runId: meta?.runId ?? null,
+        }));
     this.gitSyncPull =
       options?.gitSyncPull ?? ((rootPath) => runGitSyncPull(rootPath));
     this.gitSyncOrchestrate =
       options?.gitSyncOrchestrate ??
-      ((rootPath) => runGitSyncOrchestrate(rootPath));
+      ((rootPath) =>
+        runGitSyncOrchestrate(rootPath, { trigger: "auto-sync" }));
     this.pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.initialDelayMs = options?.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS;
     this.genericGitSyncIntervalMs =
@@ -301,7 +321,7 @@ export class HookAutoSyncWatcher {
     const p = (async () => {
       try {
         if (target === "wiki") {
-          const res = await this.pushWiki(rootPath);
+          const res = await this.pushWiki(rootPath, { runId });
           if (!res.ok) {
             console.error(
               `[paseo-plugin-repowiki] GitHub Wiki hook auto-push failed (${rootPath}, run=${runId}): ${res.message}`,
@@ -309,7 +329,7 @@ export class HookAutoSyncWatcher {
           }
           await markGithubWikiAutoPushRun(rootPath, runId);
         } else {
-          const res = await this.publishPages(rootPath);
+          const res = await this.publishPages(rootPath, { runId });
           if (!res.ok) {
             console.error(
               `[paseo-plugin-repowiki] GitHub Pages hook auto-publish failed (${rootPath}, run=${runId}): ${res.message}`,

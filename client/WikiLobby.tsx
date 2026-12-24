@@ -953,8 +953,13 @@ export function WikiLobby({
         `「${vars.displayName}」${err instanceof Error ? err.message : String(err)}`,
       );
     },
-    onSettled: () => {
+    onSettled: (_data, _err, vars) => {
       setPublishingRoot(null);
+      if (vars?.rootPath) {
+        void queryClient.invalidateQueries({
+          queryKey: ["repowiki", "trigger-history", vars.rootPath],
+        });
+      }
     },
   });
 

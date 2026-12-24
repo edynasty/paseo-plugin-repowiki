@@ -1,28 +1,33 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import {
+  ExternalLink,
   Icon,
   Loading,
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  type WikiPushTarget,
+  type WikiPushTrigger,
   wikiTriggerAutoUpdateRpc,
   wikiTriggerHistoryRpc,
 } from "../shared/rpc";
 import { useUiLocale } from "./i18n";
 
+export type TriggerHistoryTab = "runs" | "pushes" | "events" | "log";
+
 export interface TriggerHistoryPanelProps {
   theme: PluginTheme;
   rootPath: string;
   projectName: string;
+  initialTab?: TriggerHistoryTab;
+  tabRequestSeq?: number;
   onBack(): void;
 }
-
-type HistoryTab = "runs" | "events" | "log";
 
 function formatShortTime(iso: string | undefined | null): string {
   if (!iso) return "—";
@@ -41,6 +46,8 @@ export function TriggerHistoryPanel({
   theme,
   rootPath,
   projectName,
+  initialTab,
+  tabRequestSeq,
   onBack,
 }: TriggerHistoryPanelProps) {
   const { tr } = useUiLocale();
@@ -49,7 +56,22 @@ export function TriggerHistoryPanel({
   const fetchHistory = useRpc(wikiTriggerHistoryRpc);
   const triggerAuto = useRpc(wikiTriggerAutoUpdateRpc);
 
-  const [activeTab, setActiveTab] = useState<HistoryTab>("runs");
+  const [activeTab, setActiveTab] = useState<TriggerHistoryTab>(
+    initialTab ?? "runs",
+  );
+  const [pushTargetFilter, setPushTargetFilter] = useState<
+    "all" | WikiPushTarget
+  >("all");
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, tabRequestSeq]);
+
+  useEffect(() => {
+    setPushTargetFilter("all");
+  }, [rootPath]);
 
   const historyQuery = useQuery({
     queryKey: ["repowiki", "trigger-history", rootPath],
@@ -80,9 +102,39 @@ export function TriggerHistoryPanel({
 
   const data = historyQuery.data;
   const autoRuns = data?.autoHistory ?? [];
+  const pushHistory = data?.pushHistory ?? [];
   const events = data?.events ?? [];
   const logTail = data?.logTail ?? "";
   const canTrigger = Boolean(data?.ok && data?.autoUpdateConfigured);
+  const filteredPushHistory =
+    pushTargetFilter === "all"
+      ? pushHistory
+      : pushHistory.filter((item) => item.target === pushTargetFilter);
+  const presentPushTargets = Array.from(
+    new Set(pushHistory.map((item) => item.target)),
+  );
+  const targetLabel = (target: WikiPushTarget): string => {
+    switch (target) {
+      case "github-pages":
+        return "GitHub Pages";
+      case "github-wiki":
+        return "GitHub Wiki";
+      case "git-sync":
+        return tr("Git 同步", "Git Sync");
+    }
+  };
+  const triggerLabel = (trigger: WikiPushTrigger): string => {
+    switch (trigger) {
+      case "manual":
+        return tr("手动推送", "Manual");
+      case "auto-job":
+        return tr("生成后自动", "Auto (Post-Job)");
+      case "auto-hook":
+        return tr("Hook 自动", "Auto (Hook)");
+      case "auto-sync":
+        return tr("定时同步", "Auto (Sync)");
+    }
+  };
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
@@ -135,8 +187,8 @@ export function TriggerHistoryPanel({
             }}
           >
             {tr(
-              `自动更新触发历史 · ${projectName}`,
-              `Auto-Update Trigger History · ${projectName}`,
+              `触发与推送历史 · ${projectName}`,
+              `Trigger & Push History · ${projectName}`,
             )}
           </Text>
         </View>
@@ -379,6 +431,7 @@ export function TriggerHistoryPanel({
         <View
           style={{
             flexDirection: "row",
+            flexWrap: "wrap",
             gap: 6,
             borderBottomWidth: 1,
             borderBottomColor: theme.colors.border,
@@ -392,6 +445,13 @@ export function TriggerHistoryPanel({
                 label: tr(
                   `自动更新记录 (${autoRuns.length})`,
                   `Auto Runs (${autoRuns.length})`,
+                ),
+              },
+              {
+                id: "pushes" as const,
+                label: tr(
+                  `推送历史 (${pushHistory.length})`,
+                  `Push History (${pushHistory.length})`,
                 ),
               },
               {
@@ -444,6 +504,299 @@ export function TriggerHistoryPanel({
         {historyQuery.isLoading ? (
           <View style={{ paddingVertical: 32, alignItems: "center" }}>
             <Loading />
+          </View>
+        ) : activeTab === "pushes" ? (
+          <View style={{ gap: 10 }}>
+            {presentPushTargets.length > 1 && (
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                {(["all", ...presentPushTargets] as const).map((target) => {
+                  const selected = pushTargetFilter === target;
+                  const count =
+                    target === "all"
+                      ? pushHistory.length
+                      : pushHistory.filter((item) => item.target === target)
+                          .length;
+                  return (
+                    <Pressable
+                      key={target}
+                      accessibilityRole="button"
+                      onPress={() => setPushTargetFilter(target)}
+                      style={{
+                        paddingHorizontal: 9,
+                        paddingVertical: 4,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: selected
+                          ? theme.colors.accent
+                          : theme.colors.border,
+                        backgroundColor: selected
+                          ? `${theme.colors.accent}1a`
+                          : theme.colors.surface1,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: selected ? "600" : "500",
+                          color: selected
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {target === "all"
+                          ? tr(`全部 (${count})`, `All (${count})`)
+                          : `${targetLabel(target)} (${count})`}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+
+            {filteredPushHistory.length === 0 ? (
+              <Text
+                style={{
+                  fontSize: 12.5,
+                  color: theme.colors.foregroundMuted,
+                  paddingVertical: 16,
+                }}
+              >
+                {tr(
+                  "暂无推送记录。点击「手动推送」或开启自动发布/自动推送后会记录在这里。",
+                  "No push history yet. Manual pushes and automatic publishes will be recorded here.",
+                )}
+              </Text>
+            ) : (
+              filteredPushHistory.map((rec) => {
+                const isNoop = rec.ok && rec.changed === false;
+                const badgeBg = !rec.ok
+                  ? `${theme.colors.statusDanger}1c`
+                  : isNoop
+                    ? theme.colors.surface2
+                    : `${theme.colors.statusSuccess}1c`;
+                const badgeColor = !rec.ok
+                  ? theme.colors.statusDanger
+                  : isNoop
+                    ? theme.colors.foregroundMuted
+                    : theme.colors.statusSuccess;
+                const statusLabel = !rec.ok
+                  ? tr("失败", "Failed")
+                  : isNoop
+                    ? tr("无变更", "Up to date")
+                    : tr("已推送", "Pushed");
+                const durationLabel =
+                  typeof rec.durationMs === "number"
+                    ? rec.durationMs < 1000
+                      ? `${rec.durationMs}ms`
+                      : `${(rec.durationMs / 1000).toFixed(1)}s`
+                    : null;
+
+                return (
+                  <View
+                    key={rec.id}
+                    style={{
+                      padding: 12,
+                      borderRadius: 9,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                      gap: 6,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: 6,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                          gap: 6,
+                        }}
+                      >
+                        <View
+                          style={{
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: 999,
+                            backgroundColor: badgeBg,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: "600",
+                              color: badgeColor,
+                            }}
+                          >
+                            {statusLabel}
+                          </Text>
+                        </View>
+
+                        <View
+                          style={{
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: 5,
+                            backgroundColor: `${theme.colors.accent}18`,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: "600",
+                              color: theme.colors.accent,
+                            }}
+                          >
+                            {targetLabel(rec.target)}
+                          </Text>
+                        </View>
+
+                        <View
+                          style={{
+                            paddingHorizontal: 6,
+                            paddingVertical: 2,
+                            borderRadius: 5,
+                            backgroundColor: theme.colors.surface2,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 10.5,
+                              color: theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {triggerLabel(rec.trigger)}
+                          </Text>
+                        </View>
+                      </View>
+
+                      <Text
+                        style={{
+                          fontSize: 11.5,
+                          color: theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {formatShortTime(rec.time)}
+                      </Text>
+                    </View>
+
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: 10,
+                      }}
+                    >
+                      {typeof rec.pages === "number" && (
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {tr(`${rec.pages} 篇`, `${rec.pages} pages`)}
+                        </Text>
+                      )}
+                      {rec.branch && (
+                        <Text
+                          style={{
+                            fontSize: 11.5,
+                            color: theme.colors.foregroundMuted,
+                            fontFamily: "monospace",
+                          }}
+                        >
+                          {rec.branch}
+                          {rec.commit ? `@${shortSha(rec.commit)}` : ""}
+                        </Text>
+                      )}
+                      {!rec.branch && rec.commit && (
+                        <Text
+                          style={{
+                            fontSize: 11.5,
+                            color: theme.colors.foregroundMuted,
+                            fontFamily: "monospace",
+                          }}
+                        >
+                          {shortSha(rec.commit)}
+                        </Text>
+                      )}
+                      {durationLabel && (
+                        <Text
+                          style={{
+                            fontSize: 11.5,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {durationLabel}
+                        </Text>
+                      )}
+                      {rec.runId && (
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            color: theme.colors.foregroundMuted,
+                            fontFamily: "monospace",
+                          }}
+                        >
+                          {rec.runId}
+                        </Text>
+                      )}
+                      {rec.url && (
+                        <ExternalLink
+                          href={rec.url}
+                          accessibilityLabel={tr(
+                            `打开目标链接：${rec.url}`,
+                            `Open target URL: ${rec.url}`,
+                          )}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 11.5,
+                              color: theme.colors.accent,
+                            }}
+                          >
+                            {rec.target === "github-pages"
+                              ? tr("打开 Pages ↗", "Open Pages ↗")
+                              : tr("打开 Wiki ↗", "Open Wiki ↗")}
+                          </Text>
+                        </ExternalLink>
+                      )}
+                    </View>
+
+                    {rec.message ? (
+                      <Text
+                        selectable
+                        style={{
+                          fontSize: 11.5,
+                          lineHeight: 16,
+                          color: rec.ok
+                            ? theme.colors.foregroundMuted
+                            : theme.colors.statusDanger,
+                        }}
+                      >
+                        {rec.message}
+                      </Text>
+                    ) : null}
+                  </View>
+                );
+              })
+            )}
           </View>
         ) : data && !data.ok ? (
           <View

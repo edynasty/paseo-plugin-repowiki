@@ -9,6 +9,7 @@ import type {
   GitSyncMode,
   GitSyncStatusReport,
   GitSyncTargetType,
+  WikiPushTrigger,
 } from "../shared/rpc";
 import {
   buildAugmentedEnv,
@@ -16,7 +17,10 @@ import {
   parseJsonSafe,
   resolveRwikiBinary,
 } from "./rwiki";
-import { upsertGitSyncWatcherRecord } from "./workspace-registry";
+import {
+  recordPushHistory,
+  upsertGitSyncWatcherRecord,
+} from "./workspace-registry";
 
 const execFileAsync = promisify(execFile);
 
@@ -602,7 +606,12 @@ export async function runGitSyncPull(
 
 export async function runGitSyncPush(
   rootPath: string,
-  options?: { dryRun?: boolean; message?: string; rwikiPath?: string },
+  options?: {
+    dryRun?: boolean;
+    message?: string;
+    rwikiPath?: string;
+    trigger?: WikiPushTrigger;
+  },
 ): Promise<{
   ok: boolean;
   mode: string;
@@ -613,6 +622,31 @@ export async function runGitSyncPush(
   conflicts: string[];
   message: string;
 }> {
+  const startedAt = Date.now();
+  const trigger: WikiPushTrigger = options?.trigger ?? "manual";
+  const recordIfNeeded = async (out: {
+    ok: boolean;
+    commit: string;
+    branch: string;
+    filesPushed: number;
+    message: string;
+  }) => {
+    if (options?.dryRun) return;
+    await recordPushHistory(rootPath, {
+      target: "git-sync",
+      trigger,
+      ok: out.ok,
+      changed: out.ok ? Boolean(out.commit) || out.filesPushed > 0 : false,
+      pages: out.filesPushed,
+      branch: out.branch || null,
+      commit: out.commit || null,
+      url: null,
+      runId: null,
+      durationMs: Date.now() - startedAt,
+      message: out.message,
+    }).catch(() => {});
+  };
+
   try {
     const bin = await resolveBin(options?.rwikiPath);
     const args = ["-C", rootPath, "--json", "sync", "push"];
@@ -627,7 +661,7 @@ export async function runGitSyncPush(
     if (parsed) {
       const arr = (v: unknown) =>
         Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-      return {
+      const out = {
         ok: Boolean(parsed.ok),
         mode: typeof parsed.mode === "string" ? parsed.mode : "",
         commit: typeof parsed.commit === "string" ? parsed.commit : "",
@@ -641,8 +675,10 @@ export async function runGitSyncPush(
             ? parsed.message
             : extractErrorMessage(res.stdout, res.stderr, "推送完成"),
       };
+      await recordIfNeeded(out);
+      return out;
     }
-    return {
+    const failOut = {
       ok: false,
       mode: "",
       commit: "",
@@ -652,8 +688,10 @@ export async function runGitSyncPush(
       conflicts: [],
       message: extractErrorMessage(res.stdout, res.stderr, "推送 Wiki 失败"),
     };
+    await recordIfNeeded(failOut);
+    return failOut;
   } catch (err) {
-    return {
+    const failOut = {
       ok: false,
       mode: "",
       commit: "",
@@ -663,13 +701,17 @@ export async function runGitSyncPush(
       conflicts: [],
       message: err instanceof Error ? err.message : String(err),
     };
+    await recordIfNeeded(failOut);
+    return failOut;
   }
 }
 
 export async function runGitSyncOrchestrate(
   rootPath: string,
-  options?: { dryRun?: boolean; rwikiPath?: string },
+  options?: { dryRun?: boolean; rwikiPath?: string; trigger?: WikiPushTrigger },
 ): Promise<{ ok: boolean; mode: string; role: string; message: string }> {
+  const startedAt = Date.now();
+  const trigger: WikiPushTrigger = options?.trigger ?? "manual";
   try {
     const bin = await resolveBin(options?.rwikiPath);
     const args = ["-C", rootPath, "--json", "sync"];
@@ -684,8 +726,40 @@ export async function runGitSyncOrchestrate(
       mode?: string;
       role?: string;
       message?: string;
+      push?: {
+        ok?: boolean;
+        commit?: string;
+        branch?: string;
+        filesPushed?: number;
+        message?: string;
+      };
     }>(res.stdout);
     if (parsed) {
+      if (!options?.dryRun && parsed.push && typeof parsed.push === "object") {
+        const p = parsed.push;
+        const ok = Boolean(p.ok);
+        const commit = typeof p.commit === "string" ? p.commit : "";
+        const branch = typeof p.branch === "string" ? p.branch : "";
+        const filesPushed =
+          typeof p.filesPushed === "number" ? p.filesPushed : 0;
+        const message =
+          (typeof p.message === "string" && p.message) ||
+          parsed.message ||
+          (ok ? "同步推送完成" : "同步推送失败");
+        await recordPushHistory(rootPath, {
+          target: "git-sync",
+          trigger,
+          ok,
+          changed: ok ? Boolean(commit) || filesPushed > 0 : false,
+          pages: filesPushed,
+          branch: branch || null,
+          commit: commit || null,
+          url: null,
+          runId: null,
+          durationMs: Date.now() - startedAt,
+          message,
+        }).catch(() => {});
+      }
       return {
         ok: Boolean(parsed.ok),
         mode: parsed.mode ?? "",

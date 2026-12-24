@@ -4,11 +4,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import type { WikiPushTrigger } from "../shared/rpc";
 import {
   assertConfinedNoSymlinkPath,
   getGithubWikiSyncRecord,
   isExistingDirectory,
   recordGithubWikiPushResult,
+  recordPushHistory,
 } from "./workspace-registry";
 
 const execFileAsync = promisify(execFile);
@@ -1015,22 +1017,38 @@ const pushLocks = new Map<string, Promise<unknown>>();
 
 export function pushGithubWikiNow(
   rootPath: string,
+  options?: { trigger?: WikiPushTrigger; runId?: string | null },
 ): Promise<GithubWikiPushResult> {
   const key = path.resolve(rootPath);
   const prev = pushLocks.get(key) ?? Promise.resolve();
   const next = prev
     .catch(() => undefined)
-    .then(() => pushGithubWikiNowInternal(rootPath));
+    .then(() => pushGithubWikiNowInternal(rootPath, options));
   pushLocks.set(key, next);
   return next;
 }
 
 async function pushGithubWikiNowInternal(
   rootPath: string,
+  options?: { trigger?: WikiPushTrigger; runId?: string | null },
 ): Promise<GithubWikiPushResult> {
+  const startedAt = Date.now();
+  const trigger: WikiPushTrigger = options?.trigger ?? "manual";
+  const runId = options?.runId ?? null;
   const status = await inspectGithubWikiSync(rootPath, { probeRemote: true });
   if (!status.isGitRepo || !status.isGithubRemote) {
     const msg = "当前目录不是 GitHub 仓库，无法推送到 GitHub Wiki。";
+    await recordPushHistory(rootPath, {
+      target: "github-wiki",
+      trigger,
+      ok: false,
+      changed: false,
+      pages: 0,
+      url: status.wikiUrl || null,
+      runId,
+      durationMs: Date.now() - startedAt,
+      message: msg,
+    }).catch(() => {});
     return {
       ok: false,
       changed: false,
@@ -1042,6 +1060,17 @@ async function pushGithubWikiNowInternal(
   }
   if (!status.hasKnowledge) {
     const msg = "当前仓库尚无 .rwiki/knowledge 知识条目，请先生成 Wiki。";
+    await recordPushHistory(rootPath, {
+      target: "github-wiki",
+      trigger,
+      ok: false,
+      changed: false,
+      pages: 0,
+      url: status.wikiUrl || null,
+      runId,
+      durationMs: Date.now() - startedAt,
+      message: msg,
+    }).catch(() => {});
     return {
       ok: false,
       changed: false,
@@ -1053,13 +1082,25 @@ async function pushGithubWikiNowInternal(
   }
   const wikiGitUrl = deriveGithubWikiGitUrl(status.remoteUrl);
   if (!wikiGitUrl) {
+    const msg = "无法解析 GitHub Wiki 远端地址。";
+    await recordPushHistory(rootPath, {
+      target: "github-wiki",
+      trigger,
+      ok: false,
+      changed: false,
+      pages: 0,
+      url: status.wikiUrl || null,
+      runId,
+      durationMs: Date.now() - startedAt,
+      message: msg,
+    }).catch(() => {});
     return {
       ok: false,
       changed: false,
       pages: 0,
       wikiUrl: status.wikiUrl,
       wikiNotInitialized: false,
-      message: "无法解析 GitHub Wiki 远端地址。",
+      message: msg,
     };
   }
 
@@ -1069,6 +1110,11 @@ async function pushGithubWikiNowInternal(
       ok: false,
       message: msg,
       pages: 0,
+      changed: false,
+      trigger,
+      url: status.wikiUrl || null,
+      runId,
+      durationMs: Date.now() - startedAt,
     });
     return {
       ok: false,
@@ -1104,6 +1150,11 @@ async function pushGithubWikiNowInternal(
         ok: false,
         message: msg,
         pages: 0,
+        changed: false,
+        trigger,
+        url: status.wikiUrl || null,
+        runId,
+        durationMs: Date.now() - startedAt,
       });
       return {
         ok: false,
@@ -1138,6 +1189,11 @@ async function pushGithubWikiNowInternal(
         ok: true,
         message: msg,
         pages,
+        changed: false,
+        trigger,
+        url: status.wikiUrl || null,
+        runId,
+        durationMs: Date.now() - startedAt,
       });
       return {
         ok: true,
@@ -1167,6 +1223,11 @@ async function pushGithubWikiNowInternal(
         ok: false,
         message: msg,
         pages,
+        changed: false,
+        trigger,
+        url: status.wikiUrl || null,
+        runId,
+        durationMs: Date.now() - startedAt,
       });
       return {
         ok: false,
@@ -1185,6 +1246,11 @@ async function pushGithubWikiNowInternal(
         ok: false,
         message: msg,
         pages,
+        changed: false,
+        trigger,
+        url: status.wikiUrl || null,
+        runId,
+        durationMs: Date.now() - startedAt,
       });
       return {
         ok: false,
@@ -1196,11 +1262,18 @@ async function pushGithubWikiNowInternal(
       };
     }
 
+    const pushedCommit = (await runGit(tmpDir, ["rev-parse", "HEAD"])) || null;
     const msg = `已推送 ${pages} 篇 Wiki 到 GitHub Wiki（${status.ownerRepo}）`;
     await recordGithubWikiPushResult(rootPath, {
       ok: true,
       message: msg,
       pages,
+      changed: true,
+      trigger,
+      commit: pushedCommit,
+      url: status.wikiUrl || null,
+      runId,
+      durationMs: Date.now() - startedAt,
     });
     return {
       ok: true,

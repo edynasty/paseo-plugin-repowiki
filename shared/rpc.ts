@@ -341,18 +341,74 @@ export const wikiProgressSnapshotSchema = z.object({
 
 export type WikiProgressSnapshot = z.infer<typeof wikiProgressSnapshotSchema>;
 
+export const wikiRunEventUsageSchema = z.object({
+  inputTokens: z.number().int().default(0),
+  cachedInputTokens: z.number().int().default(0),
+  uncachedInputTokens: z.number().int().default(0),
+  cacheReadTokens: z.number().int().default(0),
+  cacheWriteTokens: z.number().int().default(0),
+  outputTokens: z.number().int().default(0),
+  reasoningTokens: z.number().int().default(0),
+  totalTokens: z.number().int().default(0),
+  tokenMetering: z.string().default(""),
+  estimated: z.boolean().default(false),
+});
+
+export const wikiRunEventCacheSchema = z.object({
+  telemetry: z.string().default(""),
+  coldStart: z.boolean().default(false),
+  hitRate: z.number().nullable().default(null),
+  cacheRead: z.number().int().default(0),
+  cacheWrite: z.number().int().default(0),
+  uncached: z.number().int().default(0),
+  anomaly: z.boolean().default(false),
+});
+
+export const wikiRunLogEventSchema = z.object({
+  sequence: z.number().int(),
+  timestamp: z.string(),
+  type: z.string(),
+  runId: z.string().default(""),
+  taskId: z.string().default(""),
+  workerId: z.string().default(""),
+  sessionId: z.string().default(""),
+  requestId: z.string().default(""),
+  invocationId: z.string().default(""),
+  turnId: z.string().default(""),
+  executor: z.string().default(""),
+  requestedModel: z.string().default(""),
+  observedModel: z.string().default(""),
+  reasoningEffort: z.string().default(""),
+  status: z.string().default(""),
+  durationMs: z.number().int().default(0),
+  errorCode: z.string().default(""),
+  httpStatus: z.number().int().default(0),
+  message: z.string().default(""),
+  toolName: z.string().default(""),
+  usage: wikiRunEventUsageSchema.nullable().default(null),
+  cache: wikiRunEventCacheSchema.nullable().default(null),
+  meta: z.record(z.string(), z.unknown()).optional(),
+});
+
+export type WikiRunLogEvent = z.infer<typeof wikiRunLogEventSchema>;
+
 export const wikiJobStatusRpc = defineRpc({
   name: "repowiki.job-status",
   input: z.object({
     rootPath: z.string(),
     language: z.string().optional(),
     includeRunLogs: z.boolean().optional(),
+    logRunId: z.string().optional(),
   }),
   output: z.object({
     job: wikiJobSnapshotSchema.nullable(),
     progress: wikiProgressSnapshotSchema.nullable(),
     catalogOrder: z.record(z.string(), z.number().int()).optional(),
     latestRunLogs: z.array(z.string()),
+    latestRunId: z.string().optional(),
+    latestRunEvents: z.array(wikiRunLogEventSchema).optional(),
+    latestRunTotalEvents: z.number().int().optional(),
+    serverUtcOffsetMinutes: z.number().int().optional(),
     queuedEntries: z.array(z.string()).optional(),
     lastCompletedAt: z.string().nullable().optional(),
   }),
@@ -808,6 +864,39 @@ export const wikiAutoRunRecordSchema = z.object({
 
 export type WikiAutoRunRecord = z.infer<typeof wikiAutoRunRecordSchema>;
 
+export const wikiPushTargetSchema = z.enum([
+  "github-pages",
+  "github-wiki",
+  "git-sync",
+]);
+export type WikiPushTarget = z.infer<typeof wikiPushTargetSchema>;
+
+export const wikiPushTriggerSchema = z.enum([
+  "manual",
+  "auto-job",
+  "auto-hook",
+  "auto-sync",
+]);
+export type WikiPushTrigger = z.infer<typeof wikiPushTriggerSchema>;
+
+export const wikiPushHistoryRecordSchema = z.object({
+  id: z.string(),
+  time: z.string(),
+  target: wikiPushTargetSchema,
+  trigger: wikiPushTriggerSchema,
+  ok: z.boolean(),
+  changed: z.boolean().nullable().default(null),
+  pages: z.number().int().nullable().default(null),
+  branch: z.string().nullable().default(null),
+  commit: z.string().nullable().default(null),
+  url: z.string().nullable().default(null),
+  runId: z.string().nullable().default(null),
+  durationMs: z.number().int().nullable().default(null),
+  message: z.string(),
+});
+
+export type WikiPushHistoryRecord = z.infer<typeof wikiPushHistoryRecordSchema>;
+
 export const wikiTriggerHistoryRpc = defineRpc({
   name: "repowiki.trigger-history",
   input: z.object({
@@ -834,6 +923,7 @@ export const wikiTriggerHistoryRpc = defineRpc({
       .nullable(),
     events: z.array(wikiHookEventSchema),
     autoHistory: z.array(wikiAutoRunRecordSchema),
+    pushHistory: z.array(wikiPushHistoryRecordSchema).default([]),
     logTail: z.string(),
   }),
 });

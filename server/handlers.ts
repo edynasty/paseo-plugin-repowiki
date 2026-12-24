@@ -57,6 +57,7 @@ import type {
   wikiReadRpc,
   wikiRegistryGetRpc,
   wikiRunActionRpc,
+  WikiRunLogEvent,
   wikiScanDirectoriesRpc,
   wikiSearchRpc,
   wikiStatsRpc,
@@ -131,6 +132,7 @@ import {
   findCompositeByRootPath,
   getCustomGenerationPrompt,
   getGithubWikiSyncRecord,
+  getPushHistory,
   getSpaceExportConfig,
   readWorkspaceRegistry,
   removeCustomProject,
@@ -1220,6 +1222,9 @@ export function createHandlers(
       const jobKey = makeJobKey(input.rootPath, target.effectiveLanguage);
       const job = jobManager.getJob(jobKey);
       let latestRunLogs: string[] = [];
+      let latestRunId: string | undefined;
+      let latestRunEvents: WikiRunLogEvent[] | undefined;
+      let latestRunTotalEvents: number | undefined;
       let progress: RpcOutput<typeof wikiJobStatusRpc>["progress"] = null;
       let catalogOrder: Record<string, number> | undefined;
 
@@ -1352,28 +1357,170 @@ export function createHandlers(
       }
 
       if (input.includeRunLogs && hasRwiki) {
-        const res = await execRwiki(
+        const requestedRunId = (input.logRunId ?? "").trim();
+        const safeRunId =
+          requestedRunId === "latest" || /^[A-Za-z0-9._-]+$/.test(requestedRunId)
+            ? requestedRunId
+            : "latest";
+        const secrets = settings.apiKey.trim() ? [settings.apiKey.trim()] : [];
+        const redact = (value: string) =>
+          secrets.length > 0 ? redactSecrets(value, secrets) : value;
+        const toInt = (v: unknown): number => {
+          const n = Number(v);
+          return Number.isFinite(n) ? Math.round(n) : 0;
+        };
+        const toNumOrNull = (v: unknown): number | null => {
+          if (v === null || v === undefined) return null;
+          const n = Number(v);
+          return Number.isFinite(n) ? n : null;
+        };
+
+        const jsonRes = await execRwiki(
           bin.path,
-          ["-C", target.effectiveRoot, "logs", "--run", "latest", "--limit", "50"],
+          [
+            "-C",
+            target.effectiveRoot,
+            "logs",
+            "--run",
+            safeRunId,
+            "--limit",
+            "400",
+            "--json",
+          ],
           { timeoutMs: 6_000, allowNonZero: true },
         );
-        if (res.exitCode === 0 && res.stdout.trim()) {
-          const secrets = settings.apiKey.trim() ? [settings.apiKey.trim()] : [];
-          latestRunLogs = res.stdout
-            .trim()
-            .split(/\r?\n/)
-            .slice(-50)
-            .map((line) => (secrets.length > 0 ? redactSecrets(line, secrets) : line));
+        const parsed =
+          jsonRes.exitCode === 0 && jsonRes.stdout.trim()
+            ? parseJsonSafe<{
+                runId?: string;
+                diagnostics?: { valid_lines?: number };
+                events?: Array<Record<string, unknown>> | null;
+              }>(jsonRes.stdout)
+            : null;
+
+        const hasStructuredPayload =
+          parsed !== null &&
+          typeof parsed === "object" &&
+          (Array.isArray(parsed.events) ||
+            parsed.events === null ||
+            (parsed.events === undefined && Boolean(parsed.runId)));
+
+        if (hasStructuredPayload) {
+          const rawEvents = Array.isArray(parsed.events) ? parsed.events : [];
+          const mapped: WikiRunLogEvent[] = rawEvents.map((ev) => {
+            const rawUsage =
+              ev.usage && typeof ev.usage === "object"
+                ? (ev.usage as Record<string, unknown>)
+                : null;
+            const rawCache =
+              ev.cache && typeof ev.cache === "object"
+                ? (ev.cache as Record<string, unknown>)
+                : null;
+            const rawMeta =
+              ev.meta && typeof ev.meta === "object" && !Array.isArray(ev.meta)
+                ? (ev.meta as Record<string, unknown>)
+                : undefined;
+            const meta = rawMeta
+              ? Object.fromEntries(
+                  Object.entries(rawMeta).map(([k, v]) => [
+                    k,
+                    typeof v === "string" ? redact(v) : v,
+                  ]),
+                )
+              : undefined;
+            return {
+              sequence: toInt(ev.sequence),
+              timestamp: String(ev.timestamp ?? ""),
+              type: String(ev.type ?? ""),
+              runId: String(ev.run_id ?? ""),
+              taskId: redact(String(ev.task_id ?? "")),
+              workerId: String(ev.worker_id ?? ""),
+              sessionId: String(ev.session_id ?? ""),
+              requestId: String(ev.request_id ?? ""),
+              invocationId: String(ev.invocation_id ?? ""),
+              turnId: String(ev.turn_id ?? ""),
+              executor: String(ev.executor ?? ""),
+              requestedModel: String(ev.requested_model ?? ""),
+              observedModel: String(ev.observed_model ?? ""),
+              reasoningEffort: String(ev.reasoning_effort ?? ""),
+              status: String(ev.status ?? ""),
+              durationMs: toInt(ev.duration_ms),
+              errorCode: redact(String(ev.error_code ?? "")),
+              httpStatus: toInt(ev.http_status),
+              message: redact(String(ev.message ?? "")),
+              toolName: String(ev.tool_name ?? ""),
+              usage: rawUsage
+                ? {
+                    inputTokens: toInt(rawUsage.input_tokens),
+                    cachedInputTokens: toInt(rawUsage.cached_input_tokens),
+                    uncachedInputTokens: toInt(rawUsage.uncached_input_tokens),
+                    cacheReadTokens: toInt(rawUsage.cache_read_tokens),
+                    cacheWriteTokens: toInt(rawUsage.cache_write_tokens),
+                    outputTokens: toInt(rawUsage.output_tokens),
+                    reasoningTokens: toInt(rawUsage.reasoning_tokens),
+                    totalTokens: toInt(rawUsage.total_tokens),
+                    tokenMetering: String(rawUsage.token_metering ?? ""),
+                    estimated: Boolean(rawUsage.estimated),
+                  }
+                : null,
+              cache: rawCache
+                ? {
+                    telemetry: String(rawCache.telemetry ?? ""),
+                    coldStart: Boolean(rawCache.cold_start),
+                    hitRate: toNumOrNull(rawCache.hit_rate),
+                    cacheRead: toInt(rawCache.cache_read),
+                    cacheWrite: toInt(rawCache.cache_write),
+                    uncached: toInt(rawCache.uncached),
+                    anomaly: Boolean(rawCache.anomaly),
+                  }
+                : null,
+              ...(meta ? { meta } : {}),
+            };
+          });
+          latestRunId = String(parsed.runId ?? "").trim() || undefined;
+          latestRunEvents = mapped;
+          latestRunTotalEvents =
+            typeof parsed.diagnostics?.valid_lines === "number" &&
+            Number.isFinite(parsed.diagnostics.valid_lines)
+              ? Math.round(parsed.diagnostics.valid_lines)
+              : mapped.length;
+        } else {
+          const res = await execRwiki(
+            bin.path,
+            [
+              "-C",
+              target.effectiveRoot,
+              "logs",
+              "--run",
+              safeRunId,
+              "--limit",
+              "100",
+            ],
+            { timeoutMs: 6_000, allowNonZero: true },
+          );
+          if (res.exitCode === 0 && res.stdout.trim()) {
+            latestRunLogs = res.stdout
+              .trim()
+              .split(/\r?\n/)
+              .slice(-100)
+              .map((line) => redact(line));
+          }
         }
       }
 
       const queuedEntries = jobManager.getQueuedEntries(jobKey);
       const lastCompletedAt = jobManager.getLastCompletedAt(jobKey);
+      const rawOffset = -new Date().getTimezoneOffset();
+      const serverUtcOffsetMinutes = rawOffset === 0 ? 0 : rawOffset;
       return {
         job,
         progress,
         catalogOrder,
         latestRunLogs,
+        ...(latestRunId !== undefined ? { latestRunId } : {}),
+        ...(latestRunEvents !== undefined ? { latestRunEvents } : {}),
+        ...(latestRunTotalEvents !== undefined ? { latestRunTotalEvents } : {}),
+        serverUtcOffsetMinutes,
         queuedEntries,
         lastCompletedAt,
       };
@@ -1597,6 +1744,12 @@ export function createHandlers(
       input: RpcInput<typeof wikiTriggerHistoryRpc>,
     ): Promise<RpcOutput<typeof wikiTriggerHistoryRpc>> {
       const settings = await readCurrentSettings(settingsHandle);
+      const secrets = settings.apiKey ? [settings.apiKey] : [];
+      const rawPushHistory = await getPushHistory(input.rootPath).catch(() => []);
+      const pushHistory = rawPushHistory.map((item) => ({
+        ...item,
+        message: redactSecrets(item.message, secrets),
+      }));
       const bin = await resolveRwikiBinary(settings.rwikiPath);
       if (!bin.available) {
         return {
@@ -1613,6 +1766,7 @@ export function createHandlers(
           lastUpdateMark: null,
           events: [],
           autoHistory: [],
+          pushHistory,
           logTail: "",
         };
       }
@@ -1703,6 +1857,7 @@ export function createHandlers(
           lastUpdateMark: null,
           events: [],
           autoHistory: [],
+          pushHistory,
           logTail: "",
         };
       }
@@ -1786,7 +1941,6 @@ export function createHandlers(
         }),
       );
 
-      const secrets = settings.apiKey ? [settings.apiKey] : [];
       const logTail = redactSecrets(parsed.logTail ?? "", secrets);
 
       return {
@@ -1811,6 +1965,7 @@ export function createHandlers(
             : null,
         events,
         autoHistory,
+        pushHistory,
         logTail,
       };
     },
@@ -2158,7 +2313,7 @@ export function createHandlers(
     async githubSyncPush(
       input: RpcInput<typeof wikiGithubSyncPushRpc>,
     ): Promise<RpcOutput<typeof wikiGithubSyncPushRpc>> {
-      return pushGithubWikiNow(input.rootPath);
+      return pushGithubWikiNow(input.rootPath, { trigger: "manual" });
     },
 
     async githubSyncAutoPush(
@@ -2185,6 +2340,7 @@ export function createHandlers(
     ): Promise<RpcOutput<typeof wikiGithubPagesPublishRpc>> {
       return publishGithubPagesNow(input.rootPath, {
         branch: input.branch,
+        trigger: "manual",
       });
     },
 
@@ -2290,6 +2446,7 @@ export function createHandlers(
         dryRun: input.dryRun,
         message: input.message,
         rwikiPath: currentSettings.rwikiPath,
+        trigger: "manual",
       });
     },
 
@@ -2307,6 +2464,7 @@ export function createHandlers(
       return runGitSyncOrchestrate(input.rootPath, {
         dryRun: input.dryRun,
         rwikiPath: currentSettings.rwikiPath,
+        trigger: "manual",
       });
     },
 

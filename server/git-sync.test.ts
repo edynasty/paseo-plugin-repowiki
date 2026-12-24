@@ -4,8 +4,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { HookAutoSyncWatcher } from "./auto-sync-watcher";
-import { parseGitRemoteLabel } from "./git-sync";
-import { upsertGitSyncWatcherRecord } from "./workspace-registry";
+import {
+  parseGitRemoteLabel,
+  runGitSyncOrchestrate,
+  runGitSyncPush,
+} from "./git-sync";
+import {
+  getPushHistory,
+  upsertGitSyncWatcherRecord,
+} from "./workspace-registry";
 
 test("parseGitRemoteLabel recognizes Codeup SSH and HTTPS URLs", () => {
   assert.deepEqual(
@@ -98,6 +105,94 @@ test("HookAutoSyncWatcher runs orchestrate for publisher autoCheckRemote and pul
 
     await watcher.stop();
   } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.RWIKI_PLUGIN_DATA_DIR;
+    } else {
+      process.env.RWIKI_PLUGIN_DATA_DIR = prevDataDir;
+    }
+    await fs.rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("runGitSyncPush and runGitSyncOrchestrate record pushHistory while skipping dryRun and push-less syncs", async () => {
+  const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "rwiki-sync-hist-"));
+  const prevDataDir = process.env.RWIKI_PLUGIN_DATA_DIR;
+  process.env.RWIKI_PLUGIN_DATA_DIR = path.join(tmpBase, "plugin-data");
+  const repoDir = path.join(tmpBase, "repo");
+  await fs.mkdir(repoDir, { recursive: true });
+  const fakeRwiki = path.join(tmpBase, "fake-rwiki");
+  await fs.writeFile(
+    fakeRwiki,
+    `#!/usr/bin/env bash
+case "$*" in
+  *"--version"*)
+    echo "rwiki 0.4.1-test"
+    ;;
+  *"sync push"*)
+    echo '{"ok":true,"mode":"git-branch","commit":"9988776655443322","branch":"rwiki-docs","filesPushed":12,"preservedRemote":[],"conflicts":[],"message":"已推送 12 个文件到 rwiki-docs"}'
+    ;;
+  *"--json sync"*)
+    if [ "\${FAKE_SYNC_WITH_PUSH:-0}" = "1" ]; then
+      echo '{"ok":true,"mode":"git-branch","role":"publisher","message":"同步完成","push":{"ok":true,"commit":"aabbccddeeff0011","branch":"rwiki-docs","filesPushed":4,"message":"自动推送 4 个文件"}}'
+    else
+      echo '{"ok":true,"mode":"git-branch","role":"reader","message":"仅拉取完成"}'
+    fi
+    ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+
+  try {
+    // dryRun must not pollute pushHistory
+    const dryRes = await runGitSyncPush(repoDir, {
+      dryRun: true,
+      rwikiPath: fakeRwiki,
+      trigger: "manual",
+    });
+    assert.equal(dryRes.ok, true);
+    assert.equal((await getPushHistory(repoDir)).length, 0);
+
+    // Real git-sync push records history
+    const pushRes = await runGitSyncPush(repoDir, {
+      rwikiPath: fakeRwiki,
+      trigger: "auto-job",
+    });
+    assert.equal(pushRes.ok, true);
+    let hist = await getPushHistory(repoDir);
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0].target, "git-sync");
+    assert.equal(hist[0].trigger, "auto-job");
+    assert.equal(hist[0].ok, true);
+    assert.equal(hist[0].changed, true);
+    assert.equal(hist[0].pages, 12);
+    assert.equal(hist[0].branch, "rwiki-docs");
+    assert.equal(hist[0].commit, "9988776655443322");
+
+    // Orchestrate without push step leaves pushHistory unchanged
+    process.env.FAKE_SYNC_WITH_PUSH = "0";
+    const pullOnly = await runGitSyncOrchestrate(repoDir, {
+      rwikiPath: fakeRwiki,
+      trigger: "auto-sync",
+    });
+    assert.equal(pullOnly.ok, true);
+    assert.equal((await getPushHistory(repoDir)).length, 1);
+
+    // Orchestrate with push step prepends a new record
+    process.env.FAKE_SYNC_WITH_PUSH = "1";
+    const withPush = await runGitSyncOrchestrate(repoDir, {
+      rwikiPath: fakeRwiki,
+      trigger: "auto-sync",
+    });
+    assert.equal(withPush.ok, true);
+    hist = await getPushHistory(repoDir);
+    assert.equal(hist.length, 2);
+    assert.equal(hist[0].target, "git-sync");
+    assert.equal(hist[0].trigger, "auto-sync");
+    assert.equal(hist[0].commit, "aabbccddeeff0011");
+    assert.equal(hist[0].pages, 4);
+  } finally {
+    delete process.env.FAKE_SYNC_WITH_PUSH;
     if (prevDataDir === undefined) {
       delete process.env.RWIKI_PLUGIN_DATA_DIR;
     } else {

@@ -9,7 +9,12 @@ import type {
   ProjectSpacesConfig,
   ScannedDirectory,
   SpaceExportConfig,
+  WikiPushHistoryRecord,
+  WikiPushTarget,
+  WikiPushTrigger,
 } from "../shared/rpc";
+
+const MAX_PUSH_HISTORY_PER_ROOT = 50;
 
 export interface GithubWikiSyncRecord {
   autoPush: boolean;
@@ -63,6 +68,7 @@ export interface WorkspaceRegistryData {
   customPrompts: Record<string, string>;
   githubWikiSync: Record<string, GithubWikiSyncRecord>;
   gitSyncRoots: Record<string, GitSyncWatcherRecord>;
+  pushHistory: Record<string, WikiPushHistoryRecord[]>;
 }
 
 const SKIP_SCAN_DIRS = new Set([
@@ -308,6 +314,7 @@ function emptyRegistry(): WorkspaceRegistryData {
     customPrompts: {},
     githubWikiSync: {},
     gitSyncRoots: {},
+    pushHistory: {},
   };
 }
 
@@ -582,6 +589,181 @@ function sanitizeGitSyncRoots(
   return out;
 }
 
+function sanitizePushHistory(
+  raw: unknown,
+): Record<string, WikiPushHistoryRecord[]> {
+  if (!isRecord(raw)) return {};
+  const out: Record<string, WikiPushHistoryRecord[]> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k.trim() || !Array.isArray(v)) continue;
+    const items: WikiPushHistoryRecord[] = [];
+    for (const entry of v) {
+      if (!isRecord(entry)) continue;
+      const target =
+        entry.target === "github-pages" ||
+        entry.target === "github-wiki" ||
+        entry.target === "git-sync"
+          ? entry.target
+          : null;
+      const trigger =
+        entry.trigger === "manual" ||
+        entry.trigger === "auto-job" ||
+        entry.trigger === "auto-hook" ||
+        entry.trigger === "auto-sync"
+          ? entry.trigger
+          : "manual";
+      const time = typeof entry.time === "string" ? entry.time.trim() : "";
+      if (!target || !time) continue;
+      items.push({
+        id:
+          typeof entry.id === "string" && entry.id.trim()
+            ? entry.id.trim().slice(0, 128)
+            : crypto.randomUUID(),
+        time,
+        target,
+        trigger,
+        ok: Boolean(entry.ok),
+        changed: typeof entry.changed === "boolean" ? entry.changed : null,
+        pages:
+          typeof entry.pages === "number" && Number.isFinite(entry.pages)
+            ? Math.max(0, Math.round(entry.pages))
+            : null,
+        branch:
+          typeof entry.branch === "string" && entry.branch.trim()
+            ? entry.branch.trim().slice(0, 200)
+            : null,
+        commit:
+          typeof entry.commit === "string" && entry.commit.trim()
+            ? entry.commit.trim().slice(0, 64)
+            : null,
+        url:
+          typeof entry.url === "string" && entry.url.trim()
+            ? entry.url.trim().slice(0, 500)
+            : null,
+        runId:
+          typeof entry.runId === "string" && entry.runId.trim()
+            ? entry.runId.trim().slice(0, 128)
+            : null,
+        durationMs:
+          typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)
+            ? Math.max(0, Math.round(entry.durationMs))
+            : null,
+        message:
+          typeof entry.message === "string" ? entry.message.slice(0, 1000) : "",
+      });
+      if (items.length >= MAX_PUSH_HISTORY_PER_ROOT) break;
+    }
+    out[k] = items;
+  }
+  return out;
+}
+
+function synthesizeLegacyPushHistory(
+  syncRec: GithubWikiSyncRecord | undefined,
+): WikiPushHistoryRecord[] {
+  if (!syncRec) return [];
+  const seeded: WikiPushHistoryRecord[] = [];
+  if (syncRec.lastPagesAt) {
+    seeded.push({
+      id: `legacy-pages-${syncRec.lastPagesAt}`,
+      time: syncRec.lastPagesAt,
+      target: "github-pages",
+      trigger: syncRec.lastAutoPagesRunId ? "auto-hook" : "manual",
+      ok: syncRec.lastPagesOk !== false,
+      changed: null,
+      pages: syncRec.lastPagesCount,
+      branch: "gh-pages",
+      commit: null,
+      url: syncRec.lastPagesUrl,
+      runId: syncRec.lastAutoPagesRunId,
+      durationMs: null,
+      message:
+        syncRec.lastPagesMessage ||
+        (syncRec.lastPagesOk === false
+          ? "GitHub Pages 发布失败"
+          : "GitHub Pages 已发布"),
+    });
+  }
+  if (syncRec.lastPushAt) {
+    seeded.push({
+      id: `legacy-wiki-${syncRec.lastPushAt}`,
+      time: syncRec.lastPushAt,
+      target: "github-wiki",
+      trigger: syncRec.lastAutoPushRunId ? "auto-hook" : "manual",
+      ok: syncRec.lastPushOk !== false,
+      changed: null,
+      pages: syncRec.lastPushPages,
+      branch: null,
+      commit: null,
+      url: null,
+      runId: syncRec.lastAutoPushRunId,
+      durationMs: null,
+      message:
+        syncRec.lastPushMessage ||
+        (syncRec.lastPushOk === false
+          ? "GitHub Wiki 推送失败"
+          : "GitHub Wiki 已推送"),
+    });
+  }
+  seeded.sort((a, b) => {
+    const ta = Date.parse(a.time);
+    const tb = Date.parse(b.time);
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
+  return seeded;
+}
+
+export interface PushHistoryInput {
+  target: WikiPushTarget;
+  trigger?: WikiPushTrigger;
+  ok: boolean;
+  changed?: boolean | null;
+  pages?: number | null;
+  branch?: string | null;
+  commit?: string | null;
+  url?: string | null;
+  runId?: string | null;
+  durationMs?: number | null;
+  message: string;
+  time?: string;
+}
+
+function appendPushHistoryUnlocked(
+  data: WorkspaceRegistryData,
+  canonical: string,
+  entry: PushHistoryInput,
+): WikiPushHistoryRecord {
+  const prevList =
+    data.pushHistory[canonical] ??
+    synthesizeLegacyPushHistory(data.githubWikiSync[canonical]);
+  const rec: WikiPushHistoryRecord = {
+    id: crypto.randomUUID(),
+    time: entry.time || new Date().toISOString(),
+    target: entry.target,
+    trigger: entry.trigger ?? "manual",
+    ok: Boolean(entry.ok),
+    changed: typeof entry.changed === "boolean" ? entry.changed : null,
+    pages:
+      typeof entry.pages === "number" && Number.isFinite(entry.pages)
+        ? Math.max(0, Math.round(entry.pages))
+        : null,
+    branch: entry.branch?.trim() ? entry.branch.trim().slice(0, 200) : null,
+    commit: entry.commit?.trim() ? entry.commit.trim().slice(0, 64) : null,
+    url: entry.url?.trim() ? entry.url.trim().slice(0, 500) : null,
+    runId: entry.runId?.trim() ? entry.runId.trim().slice(0, 128) : null,
+    durationMs:
+      typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)
+        ? Math.max(0, Math.round(entry.durationMs))
+        : null,
+    message: entry.message.slice(0, 1000),
+  };
+  data.pushHistory[canonical] = [rec, ...prevList].slice(
+    0,
+    MAX_PUSH_HISTORY_PER_ROOT,
+  );
+  return rec;
+}
+
 async function readRegistryUnlocked(): Promise<WorkspaceRegistryData> {
   const filePath = getRegistryFilePath();
   try {
@@ -596,6 +778,7 @@ async function readRegistryUnlocked(): Promise<WorkspaceRegistryData> {
       customPrompts: sanitizeCustomPrompts(parsed.customPrompts),
       githubWikiSync: sanitizeGithubWikiSync(parsed.githubWikiSync),
       gitSyncRoots: sanitizeGitSyncRoots(parsed.gitSyncRoots),
+      pushHistory: sanitizePushHistory(parsed.pushHistory),
     };
   } catch {
     return emptyRegistry();
@@ -672,17 +855,71 @@ export async function setGithubWikiAutoPush(
   return Boolean(enabled);
 }
 
-export async function recordGithubWikiPushResult(
+export async function recordPushHistory(
   rootPath: string,
-  result: { ok: boolean; message: string; pages: number | null },
+  entry: PushHistoryInput,
 ): Promise<void> {
   if (!rootPath.trim()) return;
   const canonical = await canonicalizeDir(rootPath);
   await updateWorkspaceRegistry((data) => {
+    appendPushHistoryUnlocked(data, canonical, entry);
+  });
+}
+
+export async function getPushHistory(
+  rootPath: string,
+  limit = MAX_PUSH_HISTORY_PER_ROOT,
+): Promise<WikiPushHistoryRecord[]> {
+  if (!rootPath.trim()) return [];
+  const canonical = await canonicalizeDir(rootPath);
+  const reg = await readWorkspaceRegistry();
+  const list =
+    reg.pushHistory[canonical] ??
+    synthesizeLegacyPushHistory(reg.githubWikiSync[canonical]);
+  const cap = Math.max(1, Math.min(MAX_PUSH_HISTORY_PER_ROOT, limit));
+  return list.slice(0, cap);
+}
+
+export async function recordGithubWikiPushResult(
+  rootPath: string,
+  result: {
+    ok: boolean;
+    message: string;
+    pages: number | null;
+    changed?: boolean | null;
+    trigger?: WikiPushTrigger;
+    commit?: string | null;
+    branch?: string | null;
+    url?: string | null;
+    runId?: string | null;
+    durationMs?: number | null;
+    skipHistory?: boolean;
+  },
+): Promise<void> {
+  if (!rootPath.trim()) return;
+  const canonical = await canonicalizeDir(rootPath);
+  const now = new Date().toISOString();
+  await updateWorkspaceRegistry((data) => {
     const prev = data.githubWikiSync[canonical] ?? emptyGithubWikiSyncRecord();
+    if (!result.skipHistory) {
+      appendPushHistoryUnlocked(data, canonical, {
+        time: now,
+        target: "github-wiki",
+        trigger: result.trigger ?? "manual",
+        ok: result.ok,
+        changed: result.changed ?? null,
+        pages: result.pages,
+        branch: result.branch ?? null,
+        commit: result.commit ?? null,
+        url: result.url ?? null,
+        runId: result.runId ?? null,
+        durationMs: result.durationMs ?? null,
+        message: result.message,
+      });
+    }
     data.githubWikiSync[canonical] = {
       ...prev,
-      lastPushAt: new Date().toISOString(),
+      lastPushAt: now,
       lastPushOk: result.ok,
       lastPushMessage: result.message.slice(0, 1000),
       lastPushPages: result.pages,
@@ -708,15 +945,44 @@ export async function setGithubPagesAutoPublish(
 
 export async function recordGithubPagesPublishResult(
   rootPath: string,
-  result: { ok: boolean; url: string | null; message: string; pages: number | null },
+  result: {
+    ok: boolean;
+    url: string | null;
+    message: string;
+    pages: number | null;
+    changed?: boolean | null;
+    trigger?: WikiPushTrigger;
+    branch?: string | null;
+    commit?: string | null;
+    runId?: string | null;
+    durationMs?: number | null;
+    skipHistory?: boolean;
+  },
 ): Promise<void> {
   if (!rootPath.trim()) return;
   const canonical = await canonicalizeDir(rootPath);
+  const now = new Date().toISOString();
   await updateWorkspaceRegistry((data) => {
     const prev = data.githubWikiSync[canonical] ?? emptyGithubWikiSyncRecord();
+    if (!result.skipHistory) {
+      appendPushHistoryUnlocked(data, canonical, {
+        time: now,
+        target: "github-pages",
+        trigger: result.trigger ?? "manual",
+        ok: result.ok,
+        changed: result.changed ?? null,
+        pages: result.pages,
+        branch: result.branch ?? "gh-pages",
+        commit: result.commit ?? null,
+        url: result.url ?? prev.lastPagesUrl,
+        runId: result.runId ?? null,
+        durationMs: result.durationMs ?? null,
+        message: result.message,
+      });
+    }
     data.githubWikiSync[canonical] = {
       ...prev,
-      lastPagesAt: new Date().toISOString(),
+      lastPagesAt: now,
       lastPagesOk: result.ok,
       lastPagesUrl: result.url ? result.url.slice(0, 500) : prev.lastPagesUrl,
       lastPagesMessage: result.message.slice(0, 1000),

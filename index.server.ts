@@ -133,7 +133,7 @@ export default function contribute(server: PluginServerContext) {
     if (path.resolve(rootPath) !== path.resolve(effectiveRoot)) return;
     const syncRec = await getGithubWikiSyncRecord(rootPath);
     if (syncRec.autoPush) {
-      const res = await pushGithubWikiNow(rootPath);
+      const res = await pushGithubWikiNow(rootPath, { trigger: "auto-job" });
       if (!res.ok) {
         console.error(
           `[paseo-plugin-repowiki] GitHub Wiki auto-push failed (${rootPath}): ${res.message}`,
@@ -141,7 +141,7 @@ export default function contribute(server: PluginServerContext) {
       }
     }
     if (syncRec.autoPublishPages) {
-      const res = await publishGithubPagesNow(rootPath);
+      const res = await publishGithubPagesNow(rootPath, { trigger: "auto-job" });
       if (!res.ok) {
         console.error(
           `[paseo-plugin-repowiki] GitHub Pages auto-publish failed (${rootPath}): ${res.message}`,
@@ -165,7 +165,10 @@ export default function contribute(server: PluginServerContext) {
       ) {
         const stRes = await getGitSyncStatus(rootPath, { rwikiPath });
         if (stRes.report?.onSourceBranch) {
-          const pushRes = await runGitSyncPush(rootPath, { rwikiPath });
+          const pushRes = await runGitSyncPush(rootPath, {
+            rwikiPath,
+            trigger: "auto-job",
+          });
           if (!pushRes.ok) {
             console.error(
               `[paseo-plugin-repowiki] Git Wiki auto-push failed (${rootPath}): ${pushRes.message}`,
