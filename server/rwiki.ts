@@ -2120,7 +2120,7 @@ async function fetchWithTimeout(
   }
 }
 
-const FALLBACK_RWIKI_RELEASE_TAG = "v0.3.1";
+const FALLBACK_RWIKI_RELEASE_TAG = "v0.4.0";
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
 export function parseChecksumForAsset(

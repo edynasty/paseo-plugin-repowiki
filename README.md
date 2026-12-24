@@ -80,7 +80,7 @@ paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki
 Or install a pinned release tag:
 
 ```bash
-paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki/tree/v0.3.3
+paseo plugin add https://github.com/edynasty/paseo-plugin-repowiki/tree/v0.4.0
 ```
 
 Then open **Settings > Plugins > RepoWiki** in Paseo to verify `rwiki` detection and configure your preferred executor (Paseo Provider, Direct API, or local Coding Agent CLI).
