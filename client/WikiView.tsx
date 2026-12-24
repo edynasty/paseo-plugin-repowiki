@@ -807,6 +807,11 @@ export function WikiView({
   });
 
   const gitSyncReport = gitSyncStatusQuery.data?.report ?? null;
+  const gitSyncStatusError =
+    gitSyncStatusQuery.data?.error ??
+    (gitSyncStatusQuery.error instanceof Error
+      ? gitSyncStatusQuery.error.message
+      : null);
   const gitSyncBusy =
     gitSyncPullMutation.isPending ||
     gitSyncPushMutation.isPending ||
@@ -3572,7 +3577,8 @@ export function WikiView({
       )}
 
       {/* Generic Git Wiki Sync Status Strip + Feature Branch Preview Banner */}
-      {gitSyncReport && (initialized || gitSyncReport.wikiStorage !== "local") && (
+      {(initialized ||
+        (gitSyncReport !== null && gitSyncReport.wikiStorage !== "local")) && (
         <View
           style={{
             borderBottomWidth: 1,
@@ -3608,59 +3614,131 @@ export function WikiView({
                   color: theme.colors.foreground,
                 }}
               >
-                {gitSyncReport.sourceBranch || overview?.branch || "main"}
-                {gitSyncReport.sourceCommit
+                {gitSyncReport?.sourceBranch || overview?.branch || "main"}
+                {gitSyncReport?.sourceCommit
                   ? ` · ${gitSyncReport.sourceCommit}`
                   : ""}
               </Text>
-              <View
-                style={{
-                  paddingHorizontal: 7,
-                  paddingVertical: 2,
-                  borderRadius: 99,
-                  backgroundColor:
-                    gitSyncReport.status === "conflict"
-                      ? theme.colors.statusDanger
-                      : gitSyncReport.status === "outdated" ||
-                          gitSyncReport.status === "local_modified" ||
-                          gitSyncReport.status === "remote_ahead"
-                        ? theme.colors.statusWarning
-                        : theme.colors.surface2,
-                }}
-              >
-                <Text
+              {gitSyncReport ? (
+                <View
                   style={{
-                    fontSize: 11,
-                    fontWeight: "600",
-                    color:
-                      gitSyncReport.status === "conflict" ||
-                      gitSyncReport.status === "outdated" ||
-                      gitSyncReport.status === "local_modified" ||
-                      gitSyncReport.status === "remote_ahead"
-                        ? theme.colors.accentForeground
-                        : theme.colors.statusSuccess,
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: 99,
+                    backgroundColor:
+                      gitSyncReport.status === "conflict"
+                        ? theme.colors.statusDanger
+                        : gitSyncReport.status === "outdated" ||
+                            gitSyncReport.status === "local_modified" ||
+                            gitSyncReport.status === "remote_ahead"
+                          ? theme.colors.statusWarning
+                          : theme.colors.surface2,
                   }}
                 >
-                  {gitSyncReport.status === "conflict"
-                    ? tr("存在冲突", "Conflicts")
-                    : gitSyncReport.status === "updating"
-                      ? tr("正在更新", "Updating")
-                      : gitSyncReport.status === "outdated"
-                        ? gitSyncReport.behindCommits > 0
-                          ? tr(
-                              `落后 ${gitSyncReport.behindCommits} 个提交`,
-                              `Behind ${gitSyncReport.behindCommits} commits`,
-                            )
-                          : tr("有待更新章节", "Outdated")
-                        : gitSyncReport.status === "branch_diff"
-                          ? tr("存在分支差异", "Branch diff")
-                          : gitSyncReport.status === "local_modified"
-                            ? tr("本地有修改", "Local changes")
-                            : gitSyncReport.status === "remote_ahead"
-                              ? tr("远端有更新", "Remote updated")
-                              : tr("已同步", "Synced")}
-                </Text>
-              </View>
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "600",
+                      color:
+                        gitSyncReport.status === "conflict" ||
+                        gitSyncReport.status === "outdated" ||
+                        gitSyncReport.status === "local_modified" ||
+                        gitSyncReport.status === "remote_ahead"
+                          ? theme.colors.accentForeground
+                          : theme.colors.statusSuccess,
+                    }}
+                  >
+                    {gitSyncReport.status === "conflict"
+                      ? tr("存在冲突", "Conflicts")
+                      : gitSyncReport.status === "updating"
+                        ? tr("正在更新", "Updating")
+                        : gitSyncReport.status === "outdated"
+                          ? gitSyncReport.behindCommits > 0
+                            ? tr(
+                                `落后 ${gitSyncReport.behindCommits} 个提交`,
+                                `Behind ${gitSyncReport.behindCommits} commits`,
+                              )
+                            : tr("有待更新章节", "Outdated")
+                          : gitSyncReport.status === "branch_diff"
+                            ? tr("存在分支差异", "Branch diff")
+                            : gitSyncReport.status === "local_modified"
+                              ? tr("本地有修改", "Local changes")
+                              : gitSyncReport.status === "remote_ahead"
+                                ? tr("远端有更新", "Remote updated")
+                                : tr("已同步", "Synced")}
+                  </Text>
+                </View>
+              ) : gitSyncStatusQuery.isFetching ? (
+                <View
+                  style={{
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: 99,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: "500",
+                      color: theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {tr("检测同步状态...", "Checking sync...")}
+                  </Text>
+                </View>
+              ) : (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  <View
+                    accessibilityLabel={gitSyncStatusError || undefined}
+                    style={{
+                      paddingHorizontal: 7,
+                      paddingVertical: 2,
+                      borderRadius: 99,
+                      backgroundColor: theme.colors.statusWarning,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: theme.colors.accentForeground,
+                      }}
+                    >
+                      {tr("同步状态暂不可用", "Sync status unavailable")}
+                    </Text>
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      void gitSyncStatusQuery.refetch();
+                    }}
+                    style={{
+                      paddingHorizontal: 7,
+                      paddingVertical: 2,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        color: theme.colors.foreground,
+                      }}
+                    >
+                      {tr("重试", "Retry")}
+                    </Text>
+                  </Pressable>
+                </View>
+              )}
               <Text
                 style={{
                   fontSize: 11.5,
@@ -3668,14 +3746,16 @@ export function WikiView({
                 }}
               >
                 {tr(
-                  `${gitSyncReport.pages} 个章节`,
-                  `${gitSyncReport.pages} chapters`,
+                  `${gitSyncReport?.pages ?? counts.total} 个章节`,
+                  `${gitSyncReport?.pages ?? counts.total} chapters`,
                 )}
-                {gitSyncReport.wikiStorage === "git-branch"
-                  ? ` · ${gitSyncReport.wikiBranch || "rwiki-docs"}`
-                  : gitSyncReport.wikiStorage === "in-repo"
-                    ? tr(" · 随代码库", " · In-repo")
-                    : tr(" · 仅本地", " · Local")}
+                {gitSyncReport
+                  ? gitSyncReport.wikiStorage === "git-branch"
+                    ? ` · ${gitSyncReport.wikiBranch || "rwiki-docs"}`
+                    : gitSyncReport.wikiStorage === "in-repo"
+                      ? tr(" · 随代码库", " · In-repo")
+                      : tr(" · 仅本地", " · Local")
+                  : ""}
               </Text>
             </View>
 
@@ -3688,7 +3768,7 @@ export function WikiView({
                 flexWrap: "wrap",
               }}
             >
-              {gitSyncReport.status === "conflict" && (
+              {gitSyncReport?.status === "conflict" && (
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => setConflictModalOpen(true)}
@@ -3871,7 +3951,11 @@ export function WikiView({
                 </Text>
               </Pressable>
               <Pressable
-                disabled={gitSyncBusy || gitSyncReport.wikiStorage === "local"}
+                disabled={
+                  gitSyncBusy ||
+                  !gitSyncReport ||
+                  gitSyncReport.wikiStorage === "local"
+                }
                 onPress={() => {
                   setSyncMenuOpen(false);
                   gitSyncPullMutation.mutate();
@@ -3882,7 +3966,10 @@ export function WikiView({
                   borderRadius: 6,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
-                  opacity: gitSyncReport.wikiStorage === "local" ? 0.45 : 1,
+                  opacity:
+                    !gitSyncReport || gitSyncReport.wikiStorage === "local"
+                      ? 0.45
+                      : 1,
                 }}
               >
                 <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
@@ -3890,7 +3977,11 @@ export function WikiView({
                 </Text>
               </Pressable>
               <Pressable
-                disabled={gitSyncBusy || gitSyncReport.wikiStorage === "local"}
+                disabled={
+                  gitSyncBusy ||
+                  !gitSyncReport ||
+                  gitSyncReport.wikiStorage === "local"
+                }
                 onPress={() => {
                   setSyncMenuOpen(false);
                   gitSyncPushMutation.mutate();
@@ -3901,7 +3992,10 @@ export function WikiView({
                   borderRadius: 6,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
-                  opacity: gitSyncReport.wikiStorage === "local" ? 0.45 : 1,
+                  opacity:
+                    !gitSyncReport || gitSyncReport.wikiStorage === "local"
+                      ? 0.45
+                      : 1,
                 }}
               >
                 <Text style={{ fontSize: 11.5, color: theme.colors.foreground }}>
@@ -3963,7 +4057,8 @@ export function WikiView({
           )}
 
           {/* Feature Branch Divergence & Local Incremental Preview Banner */}
-          {!gitSyncReport.onSourceBranch &&
+          {gitSyncReport &&
+            !gitSyncReport.onSourceBranch &&
             (gitSyncReport.divergedCommits > 0 ||
               gitSyncReport.affectedPages > 0 ||
               gitSyncReport.previewEntries.length > 0) && (

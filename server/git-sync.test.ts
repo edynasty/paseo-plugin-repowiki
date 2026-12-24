@@ -5,6 +5,7 @@ import * as path from "node:path";
 import test from "node:test";
 import { HookAutoSyncWatcher } from "./auto-sync-watcher";
 import {
+  getGitSyncStatus,
   parseGitRemoteLabel,
   runGitSyncOrchestrate,
   runGitSyncPush,
@@ -198,6 +199,52 @@ esac
     } else {
       process.env.RWIKI_PLUGIN_DATA_DIR = prevDataDir;
     }
+    await fs.rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("getGitSyncStatus passes --fast and retries without --fast on older rwiki binaries", async () => {
+  const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "rwiki-sync-fast-"));
+  const repoDir = path.join(tmpBase, "repo");
+  await fs.mkdir(repoDir, { recursive: true });
+  const argsLog = path.join(tmpBase, "args.log");
+  const fakeRwiki = path.join(tmpBase, "fake-rwiki");
+  await fs.writeFile(
+    fakeRwiki,
+    `#!/usr/bin/env bash
+if [ "\${1:-}" = "version" ] || [ "\${1:-}" = "--version" ]; then
+  echo "rwiki 0.4.1-test"
+  exit 0
+fi
+printf '%s\\n' "$*" >> "${argsLog}"
+if [ "\${FAKE_NO_FAST:-0}" = "1" ] && [[ "$*" == *"--fast"* ]]; then
+  echo "unknown flag: --fast" >&2
+  exit 2
+fi
+echo '{"wikiStorage":"local","sourceBranch":"main","currentBranch":"main","onSourceBranch":true,"status":"local_only","pages":7}'
+`,
+    { mode: 0o755 },
+  );
+
+  try {
+    const fastRes = await getGitSyncStatus(repoDir, { rwikiPath: fakeRwiki });
+    assert.equal(fastRes.ok, true);
+    assert.equal(fastRes.report?.pages, 7);
+    assert.equal(fastRes.report?.wikiStorage, "local");
+    let lines = (await fs.readFile(argsLog, "utf8")).trim().split("\n");
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /sync status --fast/);
+
+    process.env.FAKE_NO_FAST = "1";
+    const fallbackRes = await getGitSyncStatus(repoDir, { rwikiPath: fakeRwiki });
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.report?.pages, 7);
+    lines = (await fs.readFile(argsLog, "utf8")).trim().split("\n");
+    assert.equal(lines.length, 3);
+    assert.match(lines[1], /sync status --fast/);
+    assert.doesNotMatch(lines[2], /--fast/);
+  } finally {
+    delete process.env.FAKE_NO_FAST;
     await fs.rm(tmpBase, { recursive: true, force: true });
   }
 });
