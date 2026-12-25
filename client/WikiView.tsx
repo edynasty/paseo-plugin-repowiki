@@ -60,6 +60,7 @@ import { ExportConfigModal } from "./ExportConfigModal";
 import { formatDateTime } from "./format";
 import { GitSyncModal } from "./GitSyncModal";
 import { useUiLocale } from "./i18n";
+import { withAlpha } from "./modalTheme";
 import { InstallRwikiConfirmModal } from "./InstallRwikiConfirmModal";
 import {
   TriggerHistoryPanel,
@@ -2727,12 +2728,12 @@ export function WikiView({
                 borderColor:
                   normalizePath(selectedRoot) === normalizePath(projectRoot) &&
                   !activeCompositeSpace
-                    ? theme.colors.accent
+                    ? withAlpha(theme.colors.accent, 0.38)
                     : theme.colors.border,
                 backgroundColor:
                   normalizePath(selectedRoot) === normalizePath(projectRoot) &&
                   !activeCompositeSpace
-                    ? theme.colors.surface2
+                    ? withAlpha(theme.colors.accent, 0.12)
                     : theme.colors.surface0,
               }}
             >
@@ -2780,10 +2781,10 @@ export function WikiView({
                   borderRadius: 7,
                   borderWidth: 1,
                   borderColor: active
-                    ? theme.colors.accent
+                    ? withAlpha(theme.colors.accent, 0.38)
                     : theme.colors.border,
                   backgroundColor: active
-                    ? theme.colors.surface2
+                    ? withAlpha(theme.colors.accent, 0.12)
                     : theme.colors.surface0,
                 }}
               >
@@ -2879,10 +2880,10 @@ export function WikiView({
                     borderRadius: 7,
                     borderWidth: 1,
                     borderColor: active
-                      ? theme.colors.accent
+                      ? withAlpha(theme.colors.accent, 0.38)
                       : theme.colors.border,
                     backgroundColor: active
-                      ? theme.colors.surface2
+                      ? withAlpha(theme.colors.accent, 0.12)
                       : theme.colors.surface0,
                   }}
                 >

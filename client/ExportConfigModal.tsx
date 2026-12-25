@@ -9,7 +9,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type CompositeSpace,
@@ -21,6 +21,7 @@ import {
   wikiExportRpc,
 } from "../shared/rpc";
 import { useUiLocale } from "./i18n";
+import { createModalPalette, getModalInputStyle } from "./modalTheme";
 
 export interface ExportConfigModalProps {
   open: boolean;
@@ -48,6 +49,7 @@ export function ExportConfigModal({
   const { tr } = useUiLocale();
   const toast = useToast();
   const queryClient = useQueryClient();
+  const palette = useMemo(() => createModalPalette(theme), [theme]);
   const getExportConfig = useRpc(wikiExportConfigGetRpc);
   const saveExportConfig = useRpc(wikiExportConfigSaveRpc);
   const runExport = useRpc(wikiExportRpc);
@@ -241,9 +243,15 @@ export function ExportConfigModal({
       open={open}
       onOpenChange={onOpenChange}
     >
-      <Modal.Content>
-        <ScrollView style={{ maxHeight: 580 }}>
-          <View style={{ gap: 16, paddingBottom: 8 }}>
+      <Modal.Content
+        scrollable={false}
+        style={{ paddingHorizontal: 20, paddingTop: 14, paddingBottom: 16 }}
+      >
+        <View style={{ maxHeight: 580, minHeight: 0, flexShrink: 1 }}>
+          <ScrollView
+            style={{ flexShrink: 1 }}
+            contentContainerStyle={{ gap: 14, paddingBottom: 14 }}
+          >
             {/* Overwrite Confirmation Banner (shown only when target contains unowned/modified files) */}
             {pendingOverwrite && (
               <View
@@ -251,8 +259,8 @@ export function ExportConfigModal({
                   padding: 12,
                   borderRadius: 10,
                   borderWidth: 1,
-                  borderColor: theme.colors.statusWarning,
-                  backgroundColor: theme.colors.surface1,
+                  borderColor: palette.warningSoftBorder,
+                  backgroundColor: palette.warningSoftBg,
                   gap: 10,
                 }}
               >
@@ -434,7 +442,11 @@ export function ExportConfigModal({
                 value={defaultDir}
                 onChangeText={setDefaultDir}
                 placeholder={tr("docs/wiki 或 /Users/.../wiki-output", "docs/wiki or /path/to/wiki-output")}
-                style={{ fontSize: 12.5, fontFamily: "monospace" }}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                spellCheck={false}
+                style={getModalInputStyle(theme, { mono: true })}
               />
 
               <View
@@ -446,25 +458,31 @@ export function ExportConfigModal({
                   gap: 8,
                 }}
               >
-                <View style={{ flexDirection: "row", gap: 6 }}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    padding: 2,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: palette.recessedSurface,
+                  }}
+                >
                   {(["markdown", "json"] as const).map((fmt) => {
                     const active = format === fmt;
                     return (
                       <Pressable
                         key={fmt}
                         accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
                         onPress={() => setFormat(fmt)}
                         style={{
-                          paddingHorizontal: 10,
-                          paddingVertical: 5,
+                          paddingHorizontal: 11,
+                          paddingVertical: 4,
                           borderRadius: 6,
-                          borderWidth: 1,
-                          borderColor: active
-                            ? theme.colors.accent
-                            : theme.colors.border,
                           backgroundColor: active
-                            ? theme.colors.surface2
-                            : theme.colors.surface0,
+                            ? palette.elevatedSurface
+                            : "transparent",
                         }}
                       >
                         <Text
@@ -472,7 +490,7 @@ export function ExportConfigModal({
                             fontSize: 12,
                             fontWeight: active ? "600" : "400",
                             color: active
-                              ? theme.colors.accent
+                              ? theme.colors.foreground
                               : theme.colors.foregroundMuted,
                           }}
                         >
@@ -505,67 +523,6 @@ export function ExportConfigModal({
                     style={{ fontSize: 12, color: theme.colors.foreground }}
                   >
                     {tr(`按语言分目录（/${language}）`, `Split by language (/${language})`)}
-                  </Text>
-                </Pressable>
-              </View>
-
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={!initialized || exportMutation.isPending}
-                  onPress={() => exportMutation.mutate({ mode: "whole" })}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingHorizontal: 14,
-                    paddingVertical: 8,
-                    borderRadius: 8,
-                    backgroundColor: theme.colors.accent,
-                    opacity: !initialized || exportMutation.isPending ? 0.5 : 1,
-                  }}
-                >
-                  {exportMutation.isPending ? (
-                    <Icon
-                      name="Loader"
-                      size={13}
-                      color={theme.colors.accentForeground}
-                    />
-                  ) : (
-                    <Icon
-                      name="Download"
-                      size={13}
-                      color={theme.colors.accentForeground}
-                    />
-                  )}
-                  <Text
-                    style={{
-                      fontSize: 12.5,
-                      fontWeight: "600",
-                      color: theme.colors.accentForeground,
-                    }}
-                  >
-                    {tr("立即导出整库", "Export Whole Space")}
-                  </Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={saveMutation.isPending}
-                  onPress={() => saveMutation.mutate()}
-                  style={{
-                    paddingHorizontal: 12,
-                    paddingVertical: 8,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface0,
-                  }}
-                >
-                  <Text
-                    style={{ fontSize: 12.5, color: theme.colors.foreground }}
-                  >
-                    {tr("仅保存配置", "Save Settings")}
                   </Text>
                 </Pressable>
               </View>
@@ -757,7 +714,11 @@ export function ExportConfigModal({
                               "模块前缀（如 core / cli-commands，留空=全部）",
                               "Module prefix (e.g. core, empty = all)",
                             )}
-                            style={{ fontSize: 12 }}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            spellCheck={false}
+                            style={getModalInputStyle(theme, { compact: true })}
                           />
                         </View>
 
@@ -771,15 +732,20 @@ export function ExportConfigModal({
                             })
                           }
                           style={{
-                            paddingHorizontal: 8,
+                            paddingHorizontal: 9,
                             paddingVertical: 4,
                             borderRadius: 6,
                             borderWidth: 1,
-                            borderColor: theme.colors.accent,
+                            borderColor: palette.accentSoftBorder,
+                            backgroundColor: palette.accentSoftBg,
                           }}
                         >
                           <Text
-                            style={{ fontSize: 11, color: theme.colors.accent }}
+                            style={{
+                              fontSize: 11,
+                              fontWeight: "500",
+                              color: theme.colors.accent,
+                            }}
                           >
                             {tr("导出", "Export")}
                           </Text>
@@ -815,7 +781,14 @@ export function ExportConfigModal({
                           "导出目标目录（如 docs/wiki 或 /abs/path）",
                           "Target directory (e.g. docs/wiki or /abs/path)",
                         )}
-                        style={{ fontSize: 11.5, fontFamily: "monospace" }}
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        spellCheck={false}
+                        style={getModalInputStyle(theme, {
+                          mono: true,
+                          compact: true,
+                        })}
                       />
                     </View>
                   ))}
@@ -836,7 +809,9 @@ export function ExportConfigModal({
                       paddingHorizontal: 13,
                       paddingVertical: 8,
                       borderRadius: 8,
-                      backgroundColor: theme.colors.statusSuccess,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: palette.elevatedSurface,
                       opacity:
                         !initialized ||
                         exportMutation.isPending ||
@@ -848,13 +823,13 @@ export function ExportConfigModal({
                     <Icon
                       name="FolderOutput"
                       size={13}
-                      color={theme.colors.accentForeground}
+                      color={theme.colors.accent}
                     />
                     <Text
                       style={{
                         fontSize: 12.5,
                         fontWeight: "600",
-                        color: theme.colors.accentForeground,
+                        color: theme.colors.foreground,
                       }}
                     >
                       {tr(
@@ -904,8 +879,96 @@ export function ExportConfigModal({
                 ))}
               </View>
             )}
+          </ScrollView>
+
+          {/* Sticky footer */}
+          <View
+            style={{
+              flexShrink: 0,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              flexWrap: "wrap",
+              gap: 8,
+              paddingTop: 12,
+              borderTopWidth: 1,
+              borderTopColor: theme.colors.border,
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => onOpenChange(false)}
+              style={{
+                paddingHorizontal: 12,
+                paddingVertical: 7,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: palette.subtleSurface,
+              }}
+            >
+              <Text style={{ fontSize: 12.5, color: theme.colors.foreground }}>
+                {tr("关闭", "Close")}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={saveMutation.isPending}
+              onPress={() => saveMutation.mutate()}
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 7,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: palette.elevatedSurface,
+                opacity: saveMutation.isPending ? 0.6 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                {saveMutation.isPending
+                  ? tr("保存中...", "Saving...")
+                  : tr("保存导出配置", "Save Export Config")}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={!initialized || exportMutation.isPending}
+              onPress={() => exportMutation.mutate({ mode: "whole" })}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 14,
+                paddingVertical: 7,
+                borderRadius: 8,
+                backgroundColor: theme.colors.accent,
+                opacity: !initialized || exportMutation.isPending ? 0.5 : 1,
+              }}
+            >
+              <Icon
+                name={exportMutation.isPending ? "Loader" : "Download"}
+                size={13}
+                color={theme.colors.accentForeground}
+              />
+              <Text
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: "600",
+                  color: theme.colors.accentForeground,
+                }}
+              >
+                {tr("一键导出整库", "Export Whole Space")}
+              </Text>
+            </Pressable>
           </View>
-        </ScrollView>
+        </View>
       </Modal.Content>
     </Modal>
   );

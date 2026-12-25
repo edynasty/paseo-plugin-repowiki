@@ -9,7 +9,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type GitSyncEffectiveConfig,
@@ -23,6 +23,7 @@ import {
   wikiGitSyncTestRpc,
 } from "../shared/rpc";
 import { useUiLocale } from "./i18n";
+import { createModalPalette } from "./modalTheme";
 
 export interface GitSyncModalProps {
   open: boolean;
@@ -137,6 +138,7 @@ export function GitSyncModal({
   const { tr } = useUiLocale();
   const toast = useToast();
   const queryClient = useQueryClient();
+  const palette = useMemo(() => createModalPalette(theme), [theme]);
 
   const getConfig = useRpc(wikiGitSyncConfigGetRpc);
   const saveConfig = useRpc(wikiGitSyncConfigSaveRpc);
@@ -364,14 +366,20 @@ export function GitSyncModal({
       open={open}
       onOpenChange={onOpenChange}
     >
-      <Modal.Content>
+      <Modal.Content
+        scrollable={false}
+        style={{ paddingHorizontal: 20, paddingTop: 14, paddingBottom: 16 }}
+      >
         {configQuery.isLoading ? (
           <View style={{ padding: 24, alignItems: "center" }}>
             <Loading />
           </View>
         ) : (
-          <ScrollView style={{ maxHeight: 590 }}>
-            <View style={{ gap: 14, paddingBottom: 10 }}>
+          <View style={{ maxHeight: 590, minHeight: 0, flexShrink: 1 }}>
+            <ScrollView
+              style={{ flexShrink: 1 }}
+              contentContainerStyle={{ gap: 14, paddingBottom: 14 }}
+            >
               {/* Current repository metadata */}
               <View
                 style={{
@@ -442,13 +450,13 @@ export function GitSyncModal({
                         gap: 10,
                         padding: 11,
                         borderRadius: 9,
-                        borderWidth: 1.5,
+                        borderWidth: 1,
                         borderColor: selected
-                          ? theme.colors.accent
+                          ? palette.accentSoftBorder
                           : theme.colors.border,
                         backgroundColor: selected
-                          ? theme.colors.surface2
-                          : theme.colors.surface1,
+                          ? palette.accentRowBg
+                          : palette.subtleSurface,
                       }}
                     >
                       <View
@@ -496,17 +504,19 @@ export function GitSyncModal({
                           {card.recommended && (
                             <View
                               style={{
-                                paddingHorizontal: 6,
+                                paddingHorizontal: 7,
                                 paddingVertical: 1.5,
-                                borderRadius: 4,
-                                backgroundColor: theme.colors.accent,
+                                borderRadius: 999,
+                                borderWidth: 1,
+                                borderColor: palette.accentSoftBorder,
+                                backgroundColor: palette.accentSoftBg,
                               }}
                             >
                               <Text
                                 style={{
                                   fontSize: 10,
                                   fontWeight: "600",
-                                  color: theme.colors.accentForeground,
+                                  color: theme.colors.accent,
                                 }}
                               >
                                 {tr("推荐", "Recommended")}
@@ -537,8 +547,8 @@ export function GitSyncModal({
                       padding: 11,
                       borderRadius: 9,
                       borderWidth: 1,
-                      borderColor: theme.colors.statusWarning,
-                      backgroundColor: theme.colors.surface1,
+                      borderColor: palette.warningSoftBorder,
+                      backgroundColor: palette.warningSoftBg,
                       gap: 6,
                     }}
                   >
@@ -619,7 +629,16 @@ export function GitSyncModal({
                     {tr("独立 Git 目标", "Dedicated Git Target")}
                   </Text>
 
-                  <View style={{ flexDirection: "row", gap: 8 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      padding: 2,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: palette.recessedSurface,
+                    }}
+                  >
                     {(
                       [
                         {
@@ -644,26 +663,22 @@ export function GitSyncModal({
                           }
                           style={{
                             flex: 1,
-                            paddingVertical: 7,
+                            paddingVertical: 6,
                             paddingHorizontal: 10,
-                            borderRadius: 7,
-                            borderWidth: 1,
-                            borderColor: active
-                              ? theme.colors.accent
-                              : theme.colors.border,
+                            borderRadius: 6,
                             backgroundColor: active
-                              ? theme.colors.accent
-                              : theme.colors.surface0,
+                              ? palette.elevatedSurface
+                              : "transparent",
                             alignItems: "center",
                           }}
                         >
                           <Text
                             style={{
                               fontSize: 12,
-                              fontWeight: "600",
+                              fontWeight: active ? "600" : "400",
                               color: active
-                                ? theme.colors.accentForeground
-                                : theme.colors.foreground,
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
                             }}
                           >
                             {opt.label}
@@ -998,7 +1013,16 @@ export function GitSyncModal({
                   >
                     {tr("本机角色（仅保存在本机，不提交入库）", "Machine Role (local only)")}
                   </Text>
-                  <View style={{ flexDirection: "row", gap: 6 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      padding: 2,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: palette.recessedSurface,
+                    }}
+                  >
                     {roleOptions.map((opt) => {
                       const active = draft.role === opt.role;
                       return (
@@ -1007,26 +1031,22 @@ export function GitSyncModal({
                           onPress={() => handleSelectRole(opt.role)}
                           style={{
                             flex: 1,
-                            paddingVertical: 7,
+                            paddingVertical: 6,
                             paddingHorizontal: 8,
-                            borderRadius: 7,
-                            borderWidth: 1,
-                            borderColor: active
-                              ? theme.colors.accent
-                              : theme.colors.border,
+                            borderRadius: 6,
                             backgroundColor: active
-                              ? theme.colors.accent
-                              : theme.colors.surface0,
+                              ? palette.elevatedSurface
+                              : "transparent",
                             alignItems: "center",
                           }}
                         >
                           <Text
                             style={{
                               fontSize: 12,
-                              fontWeight: "600",
+                              fontWeight: active ? "600" : "400",
                               color: active
-                                ? theme.colors.accentForeground
-                                : theme.colors.foreground,
+                                ? theme.colors.foreground
+                                : theme.colors.foregroundMuted,
                             }}
                           >
                             {opt.label}
@@ -1126,9 +1146,11 @@ export function GitSyncModal({
                     borderRadius: 8,
                     borderWidth: 1,
                     borderColor: testResult.ok
-                      ? theme.colors.statusSuccess
-                      : theme.colors.statusDanger,
-                    backgroundColor: theme.colors.surface1,
+                      ? palette.successSoftBorder
+                      : palette.dangerSoftBorder,
+                    backgroundColor: testResult.ok
+                      ? palette.successSoftBg
+                      : palette.dangerSoftBg,
                   }}
                 >
                   <Text
@@ -1143,69 +1165,72 @@ export function GitSyncModal({
                   </Text>
                 </View>
               )}
+            </ScrollView>
 
-              {/* Footer buttons */}
-              <View
+            {/* Sticky footer buttons */}
+            <View
+              style={{
+                flexShrink: 0,
+                flexDirection: "row",
+                justifyContent: "flex-end",
+                gap: 8,
+                paddingTop: 12,
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                disabled={testMutation.isPending || saveMutation.isPending}
+                onPress={() => testMutation.mutate()}
                 style={{
-                  flexDirection: "row",
-                  justifyContent: "flex-end",
-                  gap: 10,
-                  paddingTop: 4,
+                  paddingHorizontal: 14,
+                  paddingVertical: 7,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: palette.subtleSurface,
+                  opacity: testMutation.isPending ? 0.6 : 1,
                 }}
               >
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={testMutation.isPending || saveMutation.isPending}
-                  onPress={() => testMutation.mutate()}
+                <Text
                   style={{
-                    paddingHorizontal: 14,
-                    paddingVertical: 8,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                    opacity: testMutation.isPending ? 0.6 : 1,
+                    fontSize: 12.5,
+                    fontWeight: "500",
+                    color: theme.colors.foreground,
                   }}
                 >
-                  <Text
-                    style={{
-                      fontSize: 12.5,
-                      fontWeight: "500",
-                      color: theme.colors.foreground,
-                    }}
-                  >
-                    {testMutation.isPending
-                      ? tr("测试中...", "Testing...")
-                      : tr("测试连接", "Test Connection")}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={saveMutation.isPending}
-                  onPress={() => saveMutation.mutate()}
+                  {testMutation.isPending
+                    ? tr("测试中...", "Testing...")
+                    : tr("测试连接", "Test Connection")}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={saveMutation.isPending}
+                onPress={() => saveMutation.mutate()}
+                style={{
+                  paddingHorizontal: 16,
+                  paddingVertical: 7,
+                  borderRadius: 8,
+                  backgroundColor: theme.colors.accent,
+                  opacity: saveMutation.isPending ? 0.6 : 1,
+                }}
+              >
+                <Text
                   style={{
-                    paddingHorizontal: 16,
-                    paddingVertical: 8,
-                    borderRadius: 8,
-                    backgroundColor: theme.colors.accent,
-                    opacity: saveMutation.isPending ? 0.6 : 1,
+                    fontSize: 12.5,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
                   }}
                 >
-                  <Text
-                    style={{
-                      fontSize: 12.5,
-                      fontWeight: "600",
-                      color: theme.colors.accentForeground,
-                    }}
-                  >
-                    {saveMutation.isPending
-                      ? tr("保存中...", "Saving...")
-                      : tr("保存并应用", "Save & Apply")}
-                  </Text>
-                </Pressable>
-              </View>
+                  {saveMutation.isPending
+                    ? tr("保存中...", "Saving...")
+                    : tr("保存并应用", "Save & Apply")}
+                </Text>
+              </Pressable>
             </View>
-          </ScrollView>
+          </View>
         )}
       </Modal.Content>
     </Modal>

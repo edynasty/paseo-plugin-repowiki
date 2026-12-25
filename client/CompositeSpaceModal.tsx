@@ -17,6 +17,7 @@ import {
   wikiProjectSpacesUpsertCompositeRpc,
 } from "../shared/rpc";
 import { useUiLocale } from "./i18n";
+import { createModalPalette, getModalInputStyle } from "./modalTheme";
 
 export interface DraftCompositeMember {
   id?: string;
@@ -69,6 +70,7 @@ export function CompositeSpaceModal({
   const { isZh, tr } = useUiLocale();
   const toast = useToast();
   const queryClient = useQueryClient();
+  const palette = useMemo(() => createModalPalette(theme), [theme]);
   const upsertComposite = useRpc(wikiProjectSpacesUpsertCompositeRpc);
   const removeComposite = useRpc(wikiProjectSpacesRemoveCompositeRpc);
 
@@ -237,9 +239,15 @@ export function CompositeSpaceModal({
       open={open}
       onOpenChange={onOpenChange}
     >
-      <Modal.Content>
-        <ScrollView style={{ maxHeight: 580 }}>
-          <View style={{ gap: 14, paddingBottom: 8 }}>
+      <Modal.Content
+        scrollable={false}
+        style={{ paddingHorizontal: 20, paddingTop: 14, paddingBottom: 16 }}
+      >
+        <View style={{ maxHeight: 580, minHeight: 0, flexShrink: 1 }}>
+          <ScrollView
+            style={{ flexShrink: 1 }}
+            contentContainerStyle={{ gap: 14, paddingBottom: 14 }}
+          >
             <Text
               style={{
                 fontSize: 12.5,
@@ -268,36 +276,58 @@ export function CompositeSpaceModal({
                 value={name}
                 onChangeText={setName}
                 placeholder={tr("例如：MyProject 汇总 Wiki", "e.g., MyProject Composite Wiki")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                autoCorrect={false}
+                style={getModalInputStyle(theme)}
               />
             </View>
 
             {/* Force mirror toggle */}
             <Pressable
-              accessibilityRole="button"
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: forceMirror }}
               onPress={() => setForceMirror((v) => !v)}
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 8,
+                gap: 10,
                 paddingHorizontal: 11,
-                paddingVertical: 8,
-                borderRadius: 8,
+                paddingVertical: 9,
+                borderRadius: 9,
                 borderWidth: 1,
                 borderColor: forceMirror
-                  ? theme.colors.accent
+                  ? palette.accentSoftBorder
                   : theme.colors.border,
-                backgroundColor: theme.colors.surface1,
+                backgroundColor: forceMirror
+                  ? palette.accentRowBg
+                  : palette.subtleSurface,
               }}
             >
-              <Icon
-                name={forceMirror ? "CheckSquare" : "Square"}
-                size={14}
-                color={
-                  forceMirror
+              <View
+                style={{
+                  width: 16,
+                  height: 16,
+                  borderRadius: 4,
+                  borderWidth: 1,
+                  borderColor: forceMirror
                     ? theme.colors.accent
-                    : theme.colors.foregroundMuted
-                }
-              />
+                    : theme.colors.border,
+                  backgroundColor: forceMirror
+                    ? theme.colors.accent
+                    : palette.recessedSurface,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                {forceMirror && (
+                  <Icon
+                    name="Check"
+                    size={11}
+                    color={theme.colors.accentForeground}
+                  />
+                )}
+              </View>
               <View style={{ flex: 1 }}>
                 <Text
                   style={{
@@ -387,7 +417,8 @@ export function CompositeSpaceModal({
                         }}
                       >
                         <Pressable
-                          accessibilityRole="button"
+                          accessibilityRole="checkbox"
+                          accessibilityState={{ checked: m.enabled }}
                           onPress={() =>
                             setMembers((prev) =>
                               prev.map((item, i) =>
@@ -397,16 +428,29 @@ export function CompositeSpaceModal({
                               ),
                             )
                           }
+                          style={{
+                            width: 16,
+                            height: 16,
+                            borderRadius: 4,
+                            borderWidth: 1,
+                            borderColor: m.enabled
+                              ? theme.colors.accent
+                              : theme.colors.border,
+                            backgroundColor: m.enabled
+                              ? theme.colors.accent
+                              : palette.recessedSurface,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
+                          }}
                         >
-                          <Icon
-                            name={m.enabled ? "CheckSquare" : "Square"}
-                            size={15}
-                            color={
-                              m.enabled
-                                ? theme.colors.accent
-                                : theme.colors.foregroundMuted
-                            }
-                          />
+                          {m.enabled && (
+                            <Icon
+                              name="Check"
+                              size={11}
+                              color={theme.colors.accentForeground}
+                            />
+                          )}
                         </Pressable>
 
                         <View style={{ flex: 1 }}>
@@ -420,22 +464,38 @@ export function CompositeSpaceModal({
                               )
                             }
                             placeholder={tr("模块别名 (如 core)", "Module alias (e.g. core)")}
-                            style={{ fontSize: 12.5 }}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            spellCheck={false}
+                            style={getModalInputStyle(theme, { compact: true })}
                           />
                         </View>
 
                         {m.isGitRepo && (
                           <View
                             style={{
-                              paddingHorizontal: 6,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 4,
+                              paddingHorizontal: 7,
                               paddingVertical: 2,
-                              borderRadius: 4,
+                              borderRadius: 999,
                               borderWidth: 1,
-                              borderColor: theme.colors.accent,
+                              borderColor: theme.colors.border,
+                              backgroundColor: palette.elevatedSurface,
                             }}
                           >
+                            <Icon
+                              name="GitBranch"
+                              size={10}
+                              color={theme.colors.foregroundMuted}
+                            />
                             <Text
-                              style={{ fontSize: 10.5, color: theme.colors.accent }}
+                              style={{
+                                fontSize: 10.5,
+                                color: theme.colors.foregroundMuted,
+                              }}
                             >
                               Git
                             </Text>
@@ -495,7 +555,14 @@ export function CompositeSpaceModal({
                               )
                             }
                             placeholder={tr("如 docs/wiki 或绝对路径", "e.g. docs/wiki or absolute path")}
-                            style={{ fontSize: 11.5, fontFamily: "monospace" }}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            autoCapitalize="none"
+                            autoCorrect={false}
+                            spellCheck={false}
+                            style={getModalInputStyle(theme, {
+                              mono: true,
+                              compact: true,
+                            })}
                           />
                         </View>
                       </View>
@@ -572,8 +639,17 @@ export function CompositeSpaceModal({
                 numberOfLines={2}
                 value={extraPathsInput}
                 onChangeText={setExtraPathsInput}
-                placeholder="/Users/.../repo-a&#10;/Users/.../repo-b"
-                style={{ minHeight: 54, fontSize: 12, fontFamily: "monospace" }}
+                placeholder={"/Users/.../repo-a\n/Users/.../repo-b"}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                spellCheck={false}
+                style={getModalInputStyle(theme, {
+                  multiline: true,
+                  mono: true,
+                  minHeight: 58,
+                  compact: true,
+                })}
               />
               <Pressable
                 accessibilityRole="button"
@@ -598,122 +674,126 @@ export function CompositeSpaceModal({
               </Pressable>
             </View>
 
-            {/* Footer actions */}
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                flexWrap: "wrap",
-                gap: 10,
-                paddingTop: 6,
-                borderTopWidth: 1,
-                borderTopColor: theme.colors.border,
-              }}
-            >
-              {editingComposite ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={removeMutation.isPending}
-                    onPress={() => removeMutation.mutate()}
+          </ScrollView>
+
+          {/* Sticky footer actions */}
+          <View
+            style={{
+              flexShrink: 0,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 10,
+              paddingTop: 12,
+              borderTopWidth: 1,
+              borderTopColor: theme.colors.border,
+            }}
+          >
+            {editingComposite ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={removeMutation.isPending}
+                  onPress={() => removeMutation.mutate()}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: palette.dangerSoftBorder,
+                    backgroundColor: palette.dangerSoftBg,
+                  }}
+                >
+                  <Icon
+                    name="Trash2"
+                    size={13}
+                    color={theme.colors.statusDanger}
+                  />
+                  <Text
                     style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      paddingHorizontal: 10,
-                      paddingVertical: 7,
-                      borderRadius: 7,
-                      borderWidth: 1,
-                      borderColor: theme.colors.statusDanger,
+                      fontSize: 12,
+                      color: theme.colors.statusDanger,
                     }}
                   >
+                    {tr("移除组合", "Remove Composite")}
+                  </Text>
+                </Pressable>
+                {editingComposite.mode === "composite-mirror" && (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setCleanupMirrorOnDelete((v) => !v)}
+                    style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                  >
                     <Icon
-                      name="Trash2"
-                      size={13}
-                      color={theme.colors.statusDanger}
+                      name={cleanupMirrorOnDelete ? "CheckSquare" : "Square"}
+                      size={12}
+                      color={theme.colors.foregroundMuted}
                     />
                     <Text
                       style={{
-                        fontSize: 12,
-                        color: theme.colors.statusDanger,
+                        fontSize: 11,
+                        color: theme.colors.foregroundMuted,
                       }}
                     >
-                      {tr("移除组合", "Remove Composite")}
+                      {tr("清理镜像缓存", "Clean mirror cache")}
                     </Text>
                   </Pressable>
-                  {editingComposite.mode === "composite-mirror" && (
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => setCleanupMirrorOnDelete((v) => !v)}
-                      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-                    >
-                      <Icon
-                        name={cleanupMirrorOnDelete ? "CheckSquare" : "Square"}
-                        size={12}
-                        color={theme.colors.foregroundMuted}
-                      />
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          color: theme.colors.foregroundMuted,
-                        }}
-                      >
-                        {tr("清理镜像缓存", "Clean mirror cache")}
-                      </Text>
-                    </Pressable>
-                  )}
-                </View>
-              ) : (
-                <View />
-              )}
-
-              <View style={{ flexDirection: "row", gap: 8 }}>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => onOpenChange(false)}
-                  style={{
-                    paddingHorizontal: 12,
-                    paddingVertical: 8,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                  }}
-                >
-                  <Text
-                    style={{ fontSize: 12.5, color: theme.colors.foreground }}
-                  >
-                    {tr("取消", "Cancel")}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={saveMutation.isPending}
-                  onPress={() => saveMutation.mutate()}
-                  style={{
-                    paddingHorizontal: 16,
-                    paddingVertical: 8,
-                    borderRadius: 8,
-                    backgroundColor: theme.colors.accent,
-                    opacity: saveMutation.isPending ? 0.6 : 1,
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 12.5,
-                      fontWeight: "600",
-                      color: theme.colors.accentForeground,
-                    }}
-                  >
-                    {saveMutation.isPending
-                      ? tr("保存中...", "Saving...")
-                      : tr("保存组合 Wiki", "Save Composite Wiki")}
-                  </Text>
-                </Pressable>
+                )}
               </View>
+            ) : (
+              <View />
+            )}
+
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => onOpenChange(false)}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 7,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: palette.subtleSurface,
+                }}
+              >
+                <Text
+                  style={{ fontSize: 12.5, color: theme.colors.foreground }}
+                >
+                  {tr("取消", "Cancel")}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={saveMutation.isPending}
+                onPress={() => saveMutation.mutate()}
+                style={{
+                  paddingHorizontal: 16,
+                  paddingVertical: 7,
+                  borderRadius: 8,
+                  backgroundColor: theme.colors.accent,
+                  opacity: saveMutation.isPending ? 0.6 : 1,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    fontWeight: "600",
+                    color: theme.colors.accentForeground,
+                  }}
+                >
+                  {saveMutation.isPending
+                    ? tr("保存中...", "Saving...")
+                    : tr("保存组合 Wiki", "Save Composite Wiki")}
+                </Text>
+              </Pressable>
             </View>
           </View>
-        </ScrollView>
+        </View>
       </Modal.Content>
     </Modal>
   );
