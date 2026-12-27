@@ -1931,6 +1931,7 @@ export function WikiView({
         action: "update",
         language: activeLanguage,
         createMissing: true,
+        evolveCatalog: true,
         customPrompt: effectiveCustomPrompt,
       });
     }
