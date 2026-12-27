@@ -50,6 +50,7 @@ import {
   wikiReadRpc,
   wikiRegistryGetRpc,
   wikiRunActionRpc,
+  wikiRwikiStatusRpc,
   wikiScanDirectoriesRpc,
   wikiSearchRpc,
   wikiStatsRpc,
@@ -277,6 +278,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(wikiJobStatusRpc, handlers.jobStatus);
   server.handle(wikiCancelJobRpc, handlers.cancelJob);
   server.handle(wikiConfigInspectRpc, handlers.configInspect);
+  server.handle(wikiRwikiStatusRpc, handlers.rwikiStatus);
   server.handle(wikiConfigSyncRpc, handlers.configSync);
   server.handle(wikiExportRpc, handlers.exportWiki);
   server.handle(wikiHooksToggleRpc, handlers.hooksToggle);

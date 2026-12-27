@@ -159,14 +159,17 @@ export async function resolveRwikiBinary(
         candidatePaths.push(path.join(dir, binName));
       }
     }
-    candidatePaths.push(path.join(home, "go", "bin", binName));
     if (isWindows()) {
       const localAppData =
         process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
-      candidatePaths.push(path.join(localAppData, "rwiki", binName));
+      candidatePaths.push(
+        path.join(localAppData, "rwiki", binName),
+        path.join(home, "go", "bin", binName),
+      );
     } else {
       candidatePaths.push(
         path.join(home, ".local", "bin", binName),
+        path.join(home, "go", "bin", binName),
         "/opt/homebrew/bin/rwiki",
         "/usr/local/bin/rwiki",
       );
@@ -2173,14 +2176,93 @@ export function verifyArchiveSha256(
 }
 
 const RELEASE_TAG_RE = /^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+const SEMVER_EXTRACT_RE = /\bv?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\b/;
+
+export interface ParsedRwikiSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+  normalized: string;
+}
 
 export function isValidReleaseTag(tag: string): boolean {
   return RELEASE_TAG_RE.test(tag);
 }
 
-async function resolveLatestReleaseTag(): Promise<string> {
+export function parseRwikiSemver(raw: string): ParsedRwikiSemver | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(SEMVER_EXTRACT_RE);
+  if (!match) return null;
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const patch = Number.parseInt(match[3], 10);
+  if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) {
+    return null;
+  }
+  const prerelease = match[4] ? match[4].split(".").filter(Boolean) : [];
+  const normalized = `${major}.${minor}.${patch}${prerelease.length > 0 ? `-${prerelease.join(".")}` : ""}`;
+  return { major, minor, patch, prerelease, normalized };
+}
+
+export function compareRwikiSemver(a: ParsedRwikiSemver, b: ParsedRwikiSemver): number {
+  if (a.major !== b.major) return a.major < b.major ? -1 : 1;
+  if (a.minor !== b.minor) return a.minor < b.minor ? -1 : 1;
+  if (a.patch !== b.patch) return a.patch < b.patch ? -1 : 1;
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;
+  if (a.prerelease.length === 0) return 1;
+  if (b.prerelease.length === 0) return -1;
+  const len = Math.max(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const aId = a.prerelease[i];
+    const bId = b.prerelease[i];
+    if (aId === undefined) return -1;
+    if (bId === undefined) return 1;
+    if (aId === bId) continue;
+    const aNum = /^\d+$/.test(aId) ? Number.parseInt(aId, 10) : null;
+    const bNum = /^\d+$/.test(bId) ? Number.parseInt(bId, 10) : null;
+    if (aNum !== null && bNum !== null) {
+      return aNum < bNum ? -1 : 1;
+    }
+    if (aNum !== null) return -1;
+    if (bNum !== null) return 1;
+    return aId < bId ? -1 : 1;
+  }
+  return 0;
+}
+
+export function isRwikiUpdateAvailable(
+  installedVersion: string,
+  latestTagOrVersion: string,
+): boolean {
+  const installed = parseRwikiSemver(installedVersion);
+  const latest = parseRwikiSemver(latestTagOrVersion);
+  if (!installed || !latest) return false;
+  return compareRwikiSemver(latest, installed) > 0;
+}
+
+export interface LatestRwikiRelease {
+  latestTag: string;
+  latestVersion: string;
+  releaseUrl: string;
+  checkedAt: number;
+  fromFallback: boolean;
+}
+
+const LATEST_RELEASE_CACHE_TTL_MS = 15 * 60_000;
+let latestReleaseCache: { value: LatestRwikiRelease; expiresAt: number } | null = null;
+
+export function invalidateLatestReleaseCache(): void {
+  latestReleaseCache = null;
+}
+
+async function resolveLatestReleaseTag(timeoutMs = 15_000): Promise<{
+  tag: string;
+  fromFallback: boolean;
+}> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(
       "https://github.com/edynasty/RepoWiki/releases/latest",
@@ -2196,18 +2278,124 @@ async function resolveLatestReleaseTag(): Promise<string> {
     if (match?.[1]) {
       const decoded = decodeURIComponent(match[1]);
       if (isValidReleaseTag(decoded)) {
-        return decoded;
+        return { tag: decoded, fromFallback: false };
       }
     }
-    return FALLBACK_RWIKI_RELEASE_TAG;
+    return { tag: FALLBACK_RWIKI_RELEASE_TAG, fromFallback: true };
   } catch {
-    return FALLBACK_RWIKI_RELEASE_TAG;
+    return { tag: FALLBACK_RWIKI_RELEASE_TAG, fromFallback: true };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function installFromGithubRelease(): Promise<{
+export async function checkLatestRwikiRelease(options?: {
+  force?: boolean;
+  timeoutMs?: number;
+}): Promise<LatestRwikiRelease> {
+  if (!options?.force && latestReleaseCache && latestReleaseCache.expiresAt > Date.now()) {
+    return latestReleaseCache.value;
+  }
+  const { tag, fromFallback } = await resolveLatestReleaseTag(options?.timeoutMs ?? 5_000);
+  const parsed = parseRwikiSemver(tag);
+  const latestVersion = parsed ? parsed.normalized : tag.replace(/^v/, "");
+  const value: LatestRwikiRelease = {
+    latestTag: tag,
+    latestVersion,
+    releaseUrl: `https://github.com/edynasty/RepoWiki/releases/tag/${encodeURIComponent(tag)}`,
+    checkedAt: Date.now(),
+    fromFallback,
+  };
+  latestReleaseCache = {
+    value,
+    expiresAt: Date.now() + (fromFallback ? 60_000 : LATEST_RELEASE_CACHE_TTL_MS),
+  };
+  return value;
+}
+
+export interface RwikiStatusInfo {
+  available: boolean;
+  path: string;
+  version: string;
+  latestTag: string;
+  latestVersion: string;
+  releaseUrl: string;
+  updateAvailable: boolean;
+  checkedAt: number;
+  fromFallback: boolean;
+  error: string | null;
+}
+
+export async function getRwikiStatus(options?: {
+  overridePath?: string;
+  forceCheck?: boolean;
+  bypassBinaryCache?: boolean;
+}): Promise<RwikiStatusInfo> {
+  const [bin, latest] = await Promise.all([
+    resolveRwikiBinary(options?.overridePath, {
+      bypassCache: Boolean(options?.bypassBinaryCache || options?.forceCheck),
+    }),
+    checkLatestRwikiRelease({ force: Boolean(options?.forceCheck) }),
+  ]);
+
+  const updateAvailable =
+    bin.available && isRwikiUpdateAvailable(bin.version, latest.latestTag);
+
+  return {
+    available: bin.available,
+    path: bin.path,
+    version: bin.version,
+    latestTag: latest.latestTag,
+    latestVersion: latest.latestVersion,
+    releaseUrl: latest.releaseUrl,
+    updateAvailable,
+    checkedAt: latest.checkedAt,
+    fromFallback: latest.fromFallback,
+    error: bin.available ? null : `rwiki binary not found (${bin.path})`,
+  };
+}
+
+function isPathInsideDir(targetPath: string, parentDir: string): boolean {
+  const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath));
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+export async function resolveReleaseInstallTarget(
+  binName: string,
+  currentBinPath?: string,
+): Promise<{ installDir: string; finalPath: string }> {
+  const defaultDir = getDefaultInstallDir();
+  const trimmed = (currentBinPath ?? "").trim();
+  if (trimmed && path.basename(trimmed) === binName) {
+    try {
+      const home = os.homedir();
+      const resolvedBin = path.resolve(trimmed);
+      const binDir = path.dirname(resolvedBin);
+      if (isPathInsideDir(resolvedBin, home)) {
+        const [binStat, dirStat] = await Promise.all([
+          fs.lstat(resolvedBin),
+          fs.lstat(binDir),
+        ]);
+        if (
+          !binStat.isSymbolicLink() &&
+          binStat.isFile() &&
+          !dirStat.isSymbolicLink() &&
+          dirStat.isDirectory()
+        ) {
+          await fs.access(binDir, fsConstants.W_OK);
+          return { installDir: binDir, finalPath: resolvedBin };
+        }
+      }
+    } catch {
+      // Fall back to default user install directory
+    }
+  }
+  return { installDir: defaultDir, finalPath: path.join(defaultDir, binName) };
+}
+
+async function installFromGithubRelease(options?: {
+  currentBinPath?: string;
+}): Promise<{
   ok: boolean;
   rwikiPath: string;
   rwikiVersion: string;
@@ -2223,7 +2411,7 @@ async function installFromGithubRelease(): Promise<{
     };
   }
 
-  const tag = await resolveLatestReleaseTag();
+  const { tag } = await resolveLatestReleaseTag();
   if (!isValidReleaseTag(tag)) {
     throw new Error(`无效的 Release 标签: ${tag}`);
   }
@@ -2308,13 +2496,15 @@ async function installFromGithubRelease(): Promise<{
       throw new Error(`解压出的 ${binName} 解析到解压目录之外，已拒绝安装`);
     }
 
-    const installDir = getDefaultInstallDir();
+    const { installDir, finalPath } = await resolveReleaseInstallTarget(
+      binName,
+      options?.currentBinPath,
+    );
     await fs.mkdir(installDir, { recursive: true });
     const installDirStat = await fs.lstat(installDir);
     if (installDirStat.isSymbolicLink() || !installDirStat.isDirectory()) {
       throw new Error(`安装目录不是有效目录或为符号链接: ${installDir}`);
     }
-    const finalPath = path.join(installDir, binName);
     const stagingPath = path.join(installDir, `.${binName}.tmp-${process.pid}-${Date.now()}`);
     await fs.copyFile(realExtractedBin, stagingPath);
     if (!isWindows()) {
@@ -2401,6 +2591,7 @@ export function resolveEffectiveLastAutoOk(
 
 export async function installRwikiBinary(
   method: "release" | "go" = "release",
+  options?: { currentBinPath?: string },
 ): Promise<{
   ok: boolean;
   rwikiPath: string;
@@ -2411,8 +2602,11 @@ export async function installRwikiBinary(
   invalidateRwikiBinaryCache();
   if (method === "release") {
     try {
-      const res = await installFromGithubRelease();
+      const res = await installFromGithubRelease({
+        currentBinPath: options?.currentBinPath,
+      });
       invalidateRwikiBinaryCache();
+      invalidateLatestReleaseCache();
       return { ...res, method: "github-release" };
     } catch (err) {
       return {
@@ -2428,6 +2622,7 @@ export async function installRwikiBinary(
   try {
     const res = await installViaGo();
     invalidateRwikiBinaryCache();
+    invalidateLatestReleaseCache();
     return { ...res, method: "go-install" };
   } catch (err) {
     return {

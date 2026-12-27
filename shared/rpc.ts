@@ -436,11 +436,17 @@ export const wikiConfigInspectRpc = defineRpc({
   input: z.object({
     rwikiPathOverride: z.string().optional(),
     apiKeyEnvOverride: z.string().optional(),
+    forceCheck: z.boolean().optional(),
   }),
   output: z.object({
     rwikiAvailable: z.boolean(),
     rwikiPath: z.string(),
     rwikiVersion: z.string(),
+    rwikiLatestTag: z.string().optional(),
+    rwikiLatestVersion: z.string().optional(),
+    rwikiReleaseUrl: z.string().optional(),
+    rwikiUpdateAvailable: z.boolean().optional(),
+    rwikiCheckFromFallback: z.boolean().optional(),
     configPath: z.string(),
     configExists: z.boolean(),
     defaultExecutor: z.string(),
@@ -449,6 +455,26 @@ export const wikiConfigInspectRpc = defineRpc({
     envKeyName: z.string(),
     envKeyPresentInDaemon: z.boolean(),
     rawError: z.string().nullable(),
+  }),
+});
+
+export const wikiRwikiStatusRpc = defineRpc({
+  name: "repowiki.rwiki-status",
+  input: z.object({
+    rwikiPathOverride: z.string().optional(),
+    forceCheck: z.boolean().optional(),
+  }),
+  output: z.object({
+    available: z.boolean(),
+    path: z.string(),
+    version: z.string(),
+    latestTag: z.string(),
+    latestVersion: z.string(),
+    releaseUrl: z.string(),
+    updateAvailable: z.boolean(),
+    checkedAt: z.number(),
+    fromFallback: z.boolean(),
+    error: z.string().nullable(),
   }),
 });
 

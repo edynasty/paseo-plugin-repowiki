@@ -26,6 +26,7 @@ import {
   wikiInstallRwikiRpc,
   wikiProjectsSummaryRpc,
   wikiRegistryGetRpc,
+  wikiRwikiStatusRpc,
 } from "../shared/rpc";
 import { formatDate } from "./format";
 import { InstallRwikiConfirmModal } from "./InstallRwikiConfirmModal";
@@ -687,6 +688,7 @@ export function WikiLobby({
   const projectRefs = useProjects({ hosts: [hostId], orderBy: "displayName" });
   const fetchSummaries = useRpc(wikiProjectsSummaryRpc);
   const fetchRegistry = useRpc(wikiRegistryGetRpc);
+  const fetchRwikiStatus = useRpc(wikiRwikiStatusRpc);
   const upsertCustomProjects = useRpc(wikiCustomProjectsUpsertRpc);
   const removeCustomProject = useRpc(wikiCustomProjectsRemoveRpc);
   const setWorkspaceIgnored = useRpc(wikiIgnoredWorkspacesSetRpc);
@@ -702,8 +704,15 @@ export function WikiLobby({
   const [ignoringRoot, setIgnoringRoot] = useState<string | null>(null);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
+  const [dismissedUpgradeTag, setDismissedUpgradeTag] = useState<string | null>(null);
   const [customPathsInput, setCustomPathsInput] = useState("");
   const [customNameInput, setCustomNameInput] = useState("");
+
+  const rwikiStatusQuery = useQuery({
+    queryKey: ["repowiki", "rwiki-status"],
+    queryFn: () => fetchRwikiStatus({}),
+    staleTime: 60_000,
+  });
 
   const registryQuery = useQuery({
     queryKey: ["repowiki", "registry"],
@@ -985,7 +994,10 @@ export function WikiLobby({
       if (res.ok) {
         toast.show(res.message, { variant: "success" });
         await queryClient.invalidateQueries({ queryKey: ["repowiki"] });
-        await summariesQuery.refetch();
+        await Promise.all([
+          rwikiStatusQuery.refetch(),
+          sortedRoots.length > 0 ? summariesQuery.refetch() : Promise.resolve(),
+        ]);
       } else {
         toast.error(res.message);
       }
@@ -1002,9 +1014,25 @@ export function WikiLobby({
       await queryClient.invalidateQueries({
         queryKey: ["repowiki", "lobby-summaries"],
       });
-      const res = await summariesQuery.refetch();
-      if (res.isError) {
+      const [statusRes, res] = await Promise.all([
+        fetchRwikiStatus({ forceCheck: true })
+          .then((data) => {
+            queryClient.setQueryData(["repowiki", "rwiki-status"], data);
+            return data;
+          })
+          .catch(() => null),
+        sortedRoots.length > 0 ? summariesQuery.refetch() : Promise.resolve(null),
+      ]);
+      if (res && res.isError) {
         toast.error(tr("刷新失败，请检查 rwiki 环境", "Refresh failed; check rwiki environment"));
+      } else if (statusRes?.available && statusRes.updateAvailable) {
+        toast.show(
+          tr(
+            `发现 rwiki 新版本 ${statusRes.latestTag}（当前 ${statusRes.version}）`,
+            `New rwiki ${statusRes.latestTag} available (installed ${statusRes.version})`,
+          ),
+          { variant: "info" },
+        );
       } else {
         toast.show(tr("已刷新项目 Wiki 状态", "Project Wiki status refreshed"), {
           variant: "success",
@@ -1014,6 +1042,16 @@ export function WikiLobby({
       setIsRefreshing(false);
     }
   };
+
+  const rwikiStatus = rwikiStatusQuery.data;
+  const rwikiMissing =
+    (rwikiStatus && !rwikiStatus.available) ||
+    Boolean(!rwikiStatus && summariesQuery.data && !summariesQuery.data.rwikiAvailable);
+  const rwikiUpgradeAvailable = Boolean(
+    rwikiStatus?.available &&
+      rwikiStatus.updateAvailable &&
+      dismissedUpgradeTag !== rwikiStatus.latestTag,
+  );
 
   const summaryMap = summariesQuery.data?.summaries ?? {};
 
@@ -1316,7 +1354,7 @@ export function WikiLobby({
           >
             {tr("涵盖技术栈与架构", "Covering architecture & modules")}
           </Text>
-          {summariesQuery.data && !summariesQuery.data.rwikiAvailable && (
+          {rwikiMissing && (
             <View
               style={{
                 marginTop: 10,
@@ -1342,7 +1380,15 @@ export function WikiLobby({
                     flex: 1,
                   }}
                 >
-                  {tr("当前机器尚未安装 rwiki CLI", "rwiki CLI is not installed on this host")}
+                  {rwikiStatus?.latestTag
+                    ? tr(
+                        `当前机器尚未安装 rwiki CLI（最新 ${rwikiStatus.latestTag}）`,
+                        `rwiki CLI is not installed (latest ${rwikiStatus.latestTag})`,
+                      )
+                    : tr(
+                        "当前机器尚未安装 rwiki CLI",
+                        "rwiki CLI is not installed on this host",
+                      )}
                 </Text>
               </View>
               <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
@@ -1382,7 +1428,9 @@ export function WikiLobby({
                   >
                     {installMutation.isPending
                       ? tr("正在安装 rwiki...", "Installing rwiki...")
-                      : tr("一键安装 rwiki", "Install rwiki")}
+                      : rwikiStatus?.latestTag
+                        ? tr(`一键安装 ${rwikiStatus.latestTag}`, `Install ${rwikiStatus.latestTag}`)
+                        : tr("一键安装 rwiki", "Install rwiki")}
                   </Text>
                 </Pressable>
 
@@ -1409,6 +1457,93 @@ export function WikiLobby({
                   />
                   <Text style={{ fontSize: 12.5, color: theme.colors.foreground }}>
                     {tr("手动指定路径", "Configure Path")}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
+          {!rwikiMissing && rwikiUpgradeAvailable && rwikiStatus && (
+            <View
+              style={{
+                marginTop: 10,
+                padding: 14,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: theme.colors.statusSuccess,
+                backgroundColor: theme.colors.surface1,
+                gap: 10,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Icon
+                  name="ArrowUpCircle"
+                  size={15}
+                  color={theme.colors.statusSuccess}
+                />
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: "600",
+                    color: theme.colors.foreground,
+                    flex: 1,
+                  }}
+                >
+                  {tr(
+                    `检测到 rwiki CLI 新版本：${rwikiStatus.version} → ${rwikiStatus.latestTag}`,
+                    `New rwiki CLI available: ${rwikiStatus.version} → ${rwikiStatus.latestTag}`,
+                  )}
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={tr("一键升级 rwiki", "Upgrade rwiki")}
+                  disabled={installMutation.isPending}
+                  onPress={() => setInstallConfirmOpen(true)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 14,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    backgroundColor: theme.colors.accent,
+                    opacity: installMutation.isPending ? 0.6 : 1,
+                  }}
+                >
+                  <Icon
+                    name={installMutation.isPending ? "Loader" : "Download"}
+                    size={14}
+                    color={theme.colors.accentForeground}
+                  />
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: "600",
+                      color: theme.colors.accentForeground,
+                    }}
+                  >
+                    {installMutation.isPending
+                      ? tr("正在升级 rwiki...", "Upgrading rwiki...")
+                      : tr(`一键升级至 ${rwikiStatus.latestTag}`, `Upgrade to ${rwikiStatus.latestTag}`)}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={tr("暂不提醒", "Dismiss")}
+                  onPress={() => setDismissedUpgradeTag(rwikiStatus.latestTag)}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Text style={{ fontSize: 12.5, color: theme.colors.foregroundMuted }}>
+                    {tr("稍后", "Later")}
                   </Text>
                 </Pressable>
               </View>
@@ -1813,6 +1948,10 @@ export function WikiLobby({
         onOpenChange={setInstallConfirmOpen}
         theme={theme}
         pending={installMutation.isPending}
+        isUpdate={Boolean(rwikiStatus?.available)}
+        currentVersion={rwikiStatus?.version}
+        latestVersion={rwikiStatus?.latestTag || rwikiStatus?.latestVersion}
+        targetPath={rwikiStatus?.available ? rwikiStatus.path : undefined}
         onConfirm={() => installMutation.mutate()}
       />
     </View>

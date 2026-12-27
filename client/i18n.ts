@@ -20,6 +20,10 @@ const zhMessages = {
     sectionEnv: "rwiki 运行环境",
     cliStatusLabel: "rwiki CLI 状态",
     cliDetected: "已检测到 {{version}}（{{path}}）",
+    cliDetectedWithLatest: "已检测到 {{version}}（{{path}}）· 最新版 {{latest}}",
+    cliUpgradeHint: "当前 {{version}}（{{path}}）· 发现新版本 {{latest}}，可一键升级",
+    cliUpToDateBadge: "{{version}} · 最新",
+    cliUpgradeBadge: "可升级 {{latest}}",
     cliMissingHint: "未检测到 rwiki（{{reason}}）",
     cliMissingDefaultReason: "请安装或填写绝对路径",
     cliCheckingHint: "正在检测本机 rwiki 环境...",
@@ -28,19 +32,21 @@ const zhMessages = {
 
     rwikiPathLabel: "rwiki 可执行文件路径（可选）",
     rwikiPathHint:
-      "留空自动从 PATH、~/go/bin、/opt/homebrew/bin、/usr/local/bin 探测",
+      "留空自动从 PATH、~/.local/bin、~/go/bin、/opt/homebrew/bin、/usr/local/bin 探测",
     configPathLabel: "rwiki 用户配置文件",
     configPathDefaultExec: " · 当前默认执行器: {{executor}}",
     configPathPending: "保存并同步后将自动生成",
 
-    installUpdateLabel: "更新 / 重装 rwiki CLI",
+    installUpdateLabel: "升级 / 重装 rwiki CLI",
+    installUpgradeLabel: "升级 rwiki CLI 至 {{latest}}",
     installNewLabel: "一键安装 rwiki CLI",
     installUpdateHint:
       "下载 GitHub 最新 Release 并严格校验 checksums.txt SHA-256（缺失或不匹配时中止安装）",
     installNewHint:
       "从 GitHub Releases 下载对应平台预编译包并严格校验 SHA-256（校验缺失或失败时中止，不自动回退）",
     installingAction: "安装中...",
-    installLatestAction: "安装最新版",
+    installUpgradeAction: "一键升级 {{latest}}",
+    installLatestAction: "重装最新版",
     installOneClickAction: "一键安装 rwiki",
     installGoLabel: "通过 Go 从源码安装（可选）",
     installGoHint:
@@ -236,6 +242,10 @@ const enMessages: MessageShape<typeof zhMessages> = {
     sectionEnv: "rwiki Environment",
     cliStatusLabel: "rwiki CLI Status",
     cliDetected: "Detected {{version}} ({{path}})",
+    cliDetectedWithLatest: "Detected {{version}} ({{path}}) · Latest {{latest}}",
+    cliUpgradeHint: "Installed {{version}} ({{path}}) · New version {{latest}} available",
+    cliUpToDateBadge: "{{version}} · Up to date",
+    cliUpgradeBadge: "Upgrade {{latest}}",
     cliMissingHint: "rwiki not detected ({{reason}})",
     cliMissingDefaultReason: "install it or provide an absolute path",
     cliCheckingHint: "Checking local rwiki environment...",
@@ -244,19 +254,21 @@ const enMessages: MessageShape<typeof zhMessages> = {
 
     rwikiPathLabel: "rwiki Binary Path (Optional)",
     rwikiPathHint:
-      "Leave empty to auto-detect from PATH, ~/go/bin, /opt/homebrew/bin, /usr/local/bin",
+      "Leave empty to auto-detect from PATH, ~/.local/bin, ~/go/bin, /opt/homebrew/bin, /usr/local/bin",
     configPathLabel: "rwiki User Config File",
     configPathDefaultExec: " · Default executor: {{executor}}",
     configPathPending: "Created automatically after saving and syncing",
 
-    installUpdateLabel: "Update / Reinstall rwiki CLI",
+    installUpdateLabel: "Upgrade / Reinstall rwiki CLI",
+    installUpgradeLabel: "Upgrade rwiki CLI to {{latest}}",
     installNewLabel: "Install rwiki CLI",
     installUpdateHint:
       "Download the latest GitHub Release and strictly verify SHA-256 against checksums.txt (aborts if missing or invalid)",
     installNewHint:
       "Download the matching platform archive from GitHub Releases with strict SHA-256 verification (aborts on checksum failure; no silent fallback)",
     installingAction: "Installing...",
-    installLatestAction: "Install Latest",
+    installUpgradeAction: "Upgrade to {{latest}}",
+    installLatestAction: "Reinstall Latest",
     installOneClickAction: "Install rwiki",
     installGoLabel: "Install from Go Source (Optional)",
     installGoHint:

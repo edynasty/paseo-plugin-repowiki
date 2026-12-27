@@ -1,14 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
   buildRwikiConfigYaml,
+  compareRwikiSemver,
   decideSingleEntryPlanStrategy,
   getDefaultSettings,
   isPaseoManagedRwikiConfig,
   isRwikiNoopOutput,
+  isRwikiUpdateAvailable,
   parseEntryFrontmatterMeta,
+  parseRwikiSemver,
   resolveEffectiveLastAutoOk,
   resolveRelatedEntries,
+  resolveReleaseInstallTarget,
   WikiJobManager,
 } from "./rwiki";
 
@@ -648,4 +655,39 @@ test("resolveEffectiveLastAutoOk clears stale auto-update failure once a newer f
     }),
     false,
   );
+});
+
+test("parseRwikiSemver and isRwikiUpdateAvailable detect upgrades accurately", () => {
+  assert.equal(parseRwikiSemver("rwiki 0.4.2")?.normalized, "0.4.2");
+  assert.equal(parseRwikiSemver("rwiki 0.4.1+ompcache")?.normalized, "0.4.1");
+  assert.equal(parseRwikiSemver("rwiki dev"), null);
+  assert.equal(isRwikiUpdateAvailable("rwiki 0.4.1", "v0.4.2"), true);
+  assert.equal(isRwikiUpdateAvailable("rwiki 0.4.2-rc.1", "v0.4.2"), true);
+  assert.equal(isRwikiUpdateAvailable("rwiki 0.4.2", "v0.4.2"), false);
+  assert.equal(isRwikiUpdateAvailable("rwiki 0.4.3", "v0.4.2"), false);
+  assert.equal(isRwikiUpdateAvailable("rwiki dev", "v0.4.2"), false);
+  assert.equal(
+    compareRwikiSemver(parseRwikiSemver("0.4.1")!, parseRwikiSemver("0.4.2")!),
+    -1,
+  );
+});
+
+test("resolveReleaseInstallTarget upgrades writable user-owned binary in place and rejects symlinks", async () => {
+  const binName = process.platform === "win32" ? "rwiki.exe" : "rwiki";
+  const homeTmp = await fs.mkdtemp(path.join(os.homedir(), ".paseo-rwiki-up-"));
+  try {
+    const existing = path.join(homeTmp, binName);
+    await fs.writeFile(existing, "#!/bin/sh\necho old\n", { mode: 0o755 });
+    const inPlace = await resolveReleaseInstallTarget(binName, existing);
+    assert.equal(inPlace.finalPath, existing);
+
+    const symDir = path.join(homeTmp, "sym");
+    await fs.mkdir(symDir);
+    const linkPath = path.join(symDir, binName);
+    await fs.symlink(existing, linkPath);
+    const symTarget = await resolveReleaseInstallTarget(binName, linkPath);
+    assert.notEqual(symTarget.finalPath, linkPath);
+  } finally {
+    await fs.rm(homeTmp, { recursive: true, force: true }).catch(() => undefined);
+  }
 });
