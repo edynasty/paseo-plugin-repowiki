@@ -15,7 +15,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { type LayoutChangeEvent, Pressable, Text, View } from "react-native";
 import {
   type ProjectSpacesConfig,
   type ProjectWikiSummary,
@@ -31,6 +31,17 @@ import {
 import { formatDate } from "./format";
 import { InstallRwikiConfirmModal } from "./InstallRwikiConfirmModal";
 import { useUiLocale } from "./i18n";
+import {
+  chunkLobbyRows,
+  getLobbyGridColumns,
+  LOBBY_CONTENT_MAX_WIDTH,
+  LOBBY_GRID_GAP,
+} from "./lobbyLayout";
+import {
+  createModalPalette,
+  getModalInputStyle,
+  withAlpha,
+} from "./modalTheme";
 
 export interface WikiLobbyProps {
   theme: PluginTheme;
@@ -193,6 +204,153 @@ function ProjectMetaRegistrar({
   return null;
 }
 
+function HeaderActionButton({
+  theme,
+  label,
+  accessibilityLabel,
+  icon,
+  variant = "secondary",
+  compact,
+  disabled,
+  onPress,
+}: {
+  theme: PluginTheme;
+  label?: string;
+  accessibilityLabel: string;
+  icon: "RefreshCw" | "Loader" | "FolderPlus" | "Settings";
+  variant?: "primary" | "secondary";
+  compact?: boolean;
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const isPrimary = variant === "primary";
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      disabled={disabled}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 6,
+        height: 32,
+        minWidth: 32,
+        paddingHorizontal: label && !compact ? 11 : 8,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: isPrimary
+          ? withAlpha(theme.colors.accent, hovered || pressed ? 0.42 : 0.26)
+          : hovered || pressed
+            ? withAlpha(theme.colors.foreground, 0.16)
+            : theme.colors.border,
+        backgroundColor: isPrimary
+          ? withAlpha(theme.colors.accent, hovered || pressed ? 0.2 : 0.13)
+          : hovered || pressed
+            ? theme.colors.surface2
+            : theme.colors.surface1,
+        opacity: disabled ? 0.55 : 1,
+      })}
+    >
+      <Icon
+        name={icon}
+        size={14}
+        color={
+          isPrimary
+            ? theme.colors.accent
+            : hovered
+              ? theme.colors.foreground
+              : theme.colors.foregroundMuted
+        }
+      />
+      {label && !compact && (
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: 12,
+            fontWeight: isPrimary ? "600" : "500",
+            color: isPrimary ? theme.colors.accent : theme.colors.foreground,
+          }}
+        >
+          {label}
+        </Text>
+      )}
+    </Pressable>
+  );
+}
+
+function FilterTabButton({
+  theme,
+  label,
+  count,
+  accessibilityLabel,
+  active,
+  onPress,
+}: {
+  theme: PluginTheme;
+  label: string;
+  count: number;
+  accessibilityLabel: string;
+  active: boolean;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        height: 30,
+        paddingHorizontal: 10,
+        borderRadius: 7,
+        backgroundColor: active
+          ? withAlpha(theme.colors.foreground, 0.09)
+          : hovered || pressed
+            ? withAlpha(theme.colors.foreground, 0.045)
+            : "transparent",
+      })}
+    >
+      <Text
+        style={{
+          fontSize: 12.5,
+          fontWeight: active ? "600" : "500",
+          color: active
+            ? theme.colors.foreground
+            : hovered
+              ? theme.colors.foreground
+              : theme.colors.foregroundMuted,
+        }}
+      >
+        {label}
+      </Text>
+      <Text
+        style={{
+          fontSize: 11.5,
+          fontWeight: active ? "600" : "400",
+          color: active
+            ? theme.colors.foreground
+            : theme.colors.foregroundMuted,
+          opacity: active ? 0.68 : 0.62,
+        }}
+      >
+        {count}
+      </Text>
+    </Pressable>
+  );
+}
+
 function ProjectCard({
   project,
   summary,
@@ -204,6 +362,7 @@ function ProjectCard({
   isIgnored,
   isPublishing,
   isIgnorePending,
+  showTopDivider,
   onPress,
   onRemoveCustom,
   onToggleIgnore,
@@ -219,12 +378,17 @@ function ProjectCard({
   isIgnored?: boolean;
   isPublishing?: boolean;
   isIgnorePending?: boolean;
+  showTopDivider?: boolean;
   onPress(): void;
   onRemoveCustom?(): void;
   onToggleIgnore?(): void;
   onManualPush?(): void;
 }) {
   const { locale, tr } = useUiLocale();
+  const [cardHovered, setCardHovered] = useState(false);
+  const [ignoreHovered, setIgnoreHovered] = useState(false);
+  const [pushHovered, setPushHovered] = useState(false);
+
   const total = summary?.counts.total ?? 0;
   const generating = Boolean(summary?.generating);
   const genCompleted = summary?.generatingCompleted ?? 0;
@@ -248,427 +412,741 @@ function ProjectCard({
       ? genStage === "catalog_planning"
         ? tr("规划目录中", "Planning")
         : genTotal > 0
-          ? tr(`生成中 ${genCompleted}/${genTotal}`, `Generating ${genCompleted}/${genTotal}`)
+          ? tr(
+              `生成中 ${genCompleted}/${genTotal}`,
+              `Generating ${genCompleted}/${genTotal}`,
+            )
           : tr("生成中", "Generating")
       : !generated
         ? tr("未生成", "Not generated")
         : needsUpdate
           ? tr("待更新", "Needs update")
           : tr("已生成", "Generated");
-  const badgeColor = isIgnored
-    ? theme.colors.foregroundMuted
-    : generating
-      ? theme.colors.accent
-      : !generated
-        ? theme.colors.foregroundMuted
-        : invalid > 0
-          ? theme.colors.statusDanger
-          : stale > 0
-            ? theme.colors.statusWarning
-            : theme.colors.statusSuccess;
+
+  const statusTone = useMemo(() => {
+    if (isIgnored) {
+      return {
+        fg: theme.colors.foregroundMuted,
+        bg: withAlpha(theme.colors.foreground, 0.055),
+        dot: theme.colors.foregroundMuted,
+        hollowDot: true,
+        accented: false,
+      };
+    }
+    if (generating) {
+      return {
+        fg: theme.colors.accent,
+        bg: withAlpha(theme.colors.accent, 0.13),
+        dot: theme.colors.accent,
+        hollowDot: false,
+        accented: true,
+      };
+    }
+    if (!generated) {
+      return {
+        fg: theme.colors.foregroundMuted,
+        bg: withAlpha(theme.colors.foreground, 0.055),
+        dot: theme.colors.foregroundMuted,
+        hollowDot: true,
+        accented: false,
+      };
+    }
+    if (invalid > 0) {
+      return {
+        fg: theme.colors.statusDanger,
+        bg: withAlpha(theme.colors.statusDanger, 0.13),
+        dot: theme.colors.statusDanger,
+        hollowDot: false,
+        accented: true,
+      };
+    }
+    if (stale > 0) {
+      return {
+        fg: theme.colors.statusWarning,
+        bg: withAlpha(theme.colors.statusWarning, 0.13),
+        dot: theme.colors.statusWarning,
+        hollowDot: false,
+        accented: true,
+      };
+    }
+    return {
+      fg: theme.colors.statusSuccess,
+      bg: withAlpha(theme.colors.statusSuccess, 0.13),
+      dot: theme.colors.statusSuccess,
+      hollowDot: false,
+      accented: true,
+    };
+  }, [isIgnored, generating, generated, invalid, stale, theme]);
 
   const initialized = generated;
+  const isListRow = viewMode === "list" && !compact;
+  const pendingSyncCount = summary?.plan
+    ? summary.plan.missing + summary.plan.stale + summary.plan.drifted
+    : 0;
+  const hasSubSpaces = subSpaceCount > 0 || compositeCount > 0;
+  const subSpaceBadgeText = tr(
+    `含 ${Math.max(subSpaceCount, compositeCount)} 个子空间`,
+    `${Math.max(subSpaceCount, compositeCount)} sub-spaces`,
+  );
 
-  const isList = viewMode === "list" || compact;
+  const showHoverInitCta =
+    !isIgnored && !generating && !initialized && !dateText && cardHovered;
+
+  const footerMetaText = isIgnored
+    ? tr("不参与扫描与智能体引用", "Excluded from Wiki & citations")
+    : generating
+      ? genLangLabel
+        ? tr(`${genLangLabel} · 正在生成`, `${genLangLabel} · Generating`)
+        : tr("正在生成中...", "Generating...")
+      : dateText
+        ? tr(`更新于 ${dateText}`, `Updated ${dateText}`)
+        : initialized
+          ? tr("已就绪", "Ready")
+          : showHoverInitCta
+            ? tr("初始化 →", "Initialize →")
+            : tr("未初始化", "Not initialized");
+
+  const cardBorderColor = generating
+    ? cardHovered
+      ? theme.colors.accent
+      : withAlpha(theme.colors.accent, 0.45)
+    : cardHovered
+      ? statusTone.accented
+        ? withAlpha(statusTone.dot, 0.38)
+        : withAlpha(theme.colors.foreground, 0.15)
+      : theme.colors.border;
+
+  const iconBoxStyle = {
+    width: isListRow ? 32 : 36,
+    height: isListRow ? 32 : 36,
+    borderRadius: isListRow ? 8 : 9,
+    backgroundColor: statusTone.accented
+      ? statusTone.bg
+      : withAlpha(theme.colors.foreground, 0.055),
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    flexShrink: 0,
+  };
+
+  const iconName = isIgnored
+    ? "EyeOff"
+    : generating
+      ? "Loader"
+      : initialized
+        ? "BookOpen"
+        : "Folder";
+
+  const iconColor = statusTone.accented
+    ? statusTone.fg
+    : theme.colors.foregroundMuted;
+
+  const customTag = project.isCustom ? (
+    <View
+      style={{
+        paddingHorizontal: 5.5,
+        paddingVertical: 1.5,
+        borderRadius: 5,
+        backgroundColor: withAlpha(theme.colors.foreground, 0.07),
+        flexShrink: 0,
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 10,
+          fontWeight: "500",
+          color: theme.colors.foregroundMuted,
+        }}
+      >
+        {tr("自定义", "Custom")}
+      </Text>
+    </View>
+  ) : null;
+
+  const subSpaceChip = hasSubSpaces ? (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 3.5,
+        paddingHorizontal: 6,
+        paddingVertical: 1.5,
+        borderRadius: 5,
+        backgroundColor: withAlpha(theme.colors.accent, 0.11),
+        flexShrink: 0,
+      }}
+    >
+      <Icon
+        name={compositeCount > 0 ? "Layers" : "GitBranch"}
+        size={10}
+        color={theme.colors.accent}
+      />
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: 10.5,
+          fontWeight: "500",
+          color: theme.colors.foregroundMuted,
+        }}
+      >
+        {subSpaceBadgeText}
+      </Text>
+    </View>
+  ) : null;
+
+  const statusIndicator = statusTone.accented ? (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+        paddingHorizontal: 7.5,
+        paddingVertical: 2.5,
+        borderRadius: 6,
+        backgroundColor: statusTone.bg,
+        flexShrink: 0,
+      }}
+    >
+      {generating ? (
+        <Icon name="Loader" size={11} color={statusTone.fg} />
+      ) : (
+        <View
+          style={{
+            width: 5.5,
+            height: 5.5,
+            borderRadius: 3,
+            backgroundColor: statusTone.dot,
+          }}
+        />
+      )}
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: 11.5,
+          fontWeight: "600",
+          color: statusTone.fg,
+        }}
+      >
+        {badgeLabel}
+      </Text>
+    </View>
+  ) : (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5.5,
+        paddingVertical: 2.5,
+        flexShrink: 0,
+      }}
+    >
+      <View
+        style={{
+          width: 6,
+          height: 6,
+          borderRadius: 3,
+          borderWidth: 1.3,
+          borderColor: theme.colors.foregroundMuted,
+          opacity: 0.55,
+        }}
+      />
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: 11.5,
+          fontWeight: "500",
+          color: theme.colors.foregroundMuted,
+          opacity: 0.8,
+        }}
+      >
+        {badgeLabel}
+      </Text>
+    </View>
+  );
+
+  const pushButton =
+    !isIgnored && initialized && onManualPush ? (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={tr(
+          `手动推送 ${project.displayName} 到 GitHub Pages`,
+          `Publish ${project.displayName} to GitHub Pages`,
+        )}
+        disabled={isPublishing}
+        onHoverIn={() => setPushHovered(true)}
+        onHoverOut={() => setPushHovered(false)}
+        onPress={(e) => {
+          e.stopPropagation?.();
+          onManualPush();
+        }}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 7.5,
+          paddingVertical: 2.5,
+          borderRadius: 6,
+          backgroundColor:
+            pushHovered || pressed
+              ? withAlpha(theme.colors.accent, 0.16)
+              : withAlpha(theme.colors.foreground, 0.06),
+          opacity: isPublishing ? 0.6 : 1,
+          flexShrink: 0,
+        })}
+      >
+        <Icon
+          name={isPublishing ? "Loader" : "UploadCloud"}
+          size={11}
+          color={
+            pushHovered
+              ? theme.colors.accent
+              : theme.colors.foregroundMuted
+          }
+        />
+        <Text
+          numberOfLines={1}
+          style={{
+            fontSize: 11.5,
+            fontWeight: "500",
+            color: pushHovered
+              ? theme.colors.accent
+              : theme.colors.foreground,
+          }}
+        >
+          {isPublishing ? tr("推送中", "Pushing") : tr("推送", "Push")}
+        </Text>
+      </Pressable>
+    ) : null;
+
+  const ignoreAction = (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 2,
+        flexShrink: 0,
+      }}
+    >
+      {project.isCustom && onRemoveCustom && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={tr(
+            `从大厅移除 ${project.displayName}`,
+            `Remove ${project.displayName} from lobby`,
+          )}
+          onPress={(e) => {
+            e.stopPropagation?.();
+            onRemoveCustom();
+          }}
+          style={({ pressed }) => ({
+            padding: 4,
+            borderRadius: 6,
+            backgroundColor: pressed
+              ? withAlpha(theme.colors.foreground, 0.08)
+              : "transparent",
+            opacity: cardHovered ? 0.85 : 0.45,
+          })}
+        >
+          <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+        </Pressable>
+      )}
+      {onToggleIgnore && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={
+            isIgnored
+              ? tr(
+                  `恢复 ${project.displayName}`,
+                  `Restore ${project.displayName}`,
+                )
+              : tr(
+                  `忽略 ${project.displayName}`,
+                  `Ignore ${project.displayName}`,
+                )
+          }
+          disabled={isIgnorePending}
+          onHoverIn={() => setIgnoreHovered(true)}
+          onHoverOut={() => setIgnoreHovered(false)}
+          onPress={(e) => {
+            e.stopPropagation?.();
+            onToggleIgnore();
+          }}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 3.5,
+            paddingHorizontal: 6,
+            paddingVertical: 2.5,
+            borderRadius: 6,
+            backgroundColor: isIgnored
+              ? withAlpha(theme.colors.accent, ignoreHovered || pressed ? 0.22 : 0.14)
+              : ignoreHovered || pressed
+                ? withAlpha(theme.colors.foreground, 0.09)
+                : "transparent",
+            opacity: isIgnorePending
+              ? 0.45
+              : isIgnored || ignoreHovered || pressed
+                ? 1
+                : cardHovered
+                  ? 0.78
+                  : 0.36,
+          })}
+        >
+          <Icon
+            name={isIgnored ? "Eye" : "EyeOff"}
+            size={11}
+            color={
+              isIgnored
+                ? theme.colors.accent
+                : ignoreHovered
+                  ? theme.colors.foreground
+                  : theme.colors.foregroundMuted
+            }
+          />
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 11,
+              fontWeight: isIgnored ? "600" : "500",
+              color: isIgnored
+                ? theme.colors.accent
+                : ignoreHovered
+                  ? theme.colors.foreground
+                  : theme.colors.foregroundMuted,
+            }}
+          >
+            {isIgnored ? tr("恢复", "Restore") : tr("忽略", "Ignore")}
+          </Text>
+        </Pressable>
+      )}
+    </View>
+  );
+
+  const metadataRow = (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 7,
+        minHeight: 18,
+      }}
+    >
+      {isIgnored ? (
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="middle"
+          style={{
+            flex: 1,
+            minWidth: 0,
+            fontSize: 11.5,
+            color: theme.colors.foregroundMuted,
+            opacity: 0.8,
+            fontFamily: "monospace",
+          }}
+        >
+          {project.rootPath}
+        </Text>
+      ) : initialized ? (
+        <>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              flexShrink: 0,
+            }}
+          >
+            <Icon
+              name="FileText"
+              size={11.5}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text
+              style={{
+                fontSize: 12,
+                color: theme.colors.foregroundMuted,
+              }}
+            >
+              {tr(`${total} 篇文档`, `${total} docs`)}
+            </Text>
+          </View>
+          {pendingSyncCount > 0 && (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 3.5,
+                flexShrink: 0,
+              }}
+            >
+              <Icon
+                name="RefreshCw"
+                size={11}
+                color={theme.colors.statusWarning}
+              />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 11.5,
+                  color: theme.colors.statusWarning,
+                }}
+              >
+                {pendingSyncCount} {tr("待同步", "to sync")}
+              </Text>
+            </View>
+          )}
+          {subSpaceChip}
+        </>
+      ) : (
+        <>
+          {subSpaceChip}
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              fontSize: 12,
+              color: theme.colors.foregroundMuted,
+              opacity: 0.72,
+            }}
+          >
+            {tr(
+              "点击初始化或扫描子目录 Wiki",
+              "Click to initialize or scan sub-repos",
+            )}
+          </Text>
+        </>
+      )}
+    </View>
+  );
+
+  if (isListRow) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={tr(
+          `打开 ${project.displayName} Repo Wiki`,
+          `Open ${project.displayName} Repo Wiki`,
+        )}
+        onHoverIn={() => setCardHovered(true)}
+        onHoverOut={() => setCardHovered(false)}
+        onPress={onPress}
+        style={({ pressed }) => ({
+          width: "100%",
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 16,
+          paddingHorizontal: 14,
+          paddingVertical: 11,
+          borderTopWidth: showTopDivider ? 1 : 0,
+          borderTopColor: theme.colors.border,
+          backgroundColor:
+            pressed || cardHovered
+              ? theme.colors.surface2
+              : theme.colors.surface1,
+          opacity: isIgnored ? 0.84 : 1,
+        })}
+      >
+        <View
+          style={{
+            flex: 1,
+            minWidth: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 12,
+          }}
+        >
+          <View style={iconBoxStyle}>
+            <Icon name={iconName} size={15} color={iconColor} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0, gap: 2.5 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+              }}
+            >
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{
+                  flexShrink: 1,
+                  fontSize: 13.5,
+                  fontWeight: "600",
+                  color: theme.colors.foreground,
+                }}
+              >
+                {project.displayName}
+              </Text>
+              {customTag}
+            </View>
+            {metadataRow}
+          </View>
+        </View>
+
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+            flexShrink: 0,
+          }}
+        >
+          {statusIndicator}
+          {pushButton}
+          <Text
+            numberOfLines={1}
+            style={{
+              minWidth: 122,
+              textAlign: "right",
+              fontSize: 11.5,
+              fontWeight: showHoverInitCta ? "500" : "400",
+              color:
+                (!isIgnored && generating) || showHoverInitCta
+                  ? theme.colors.accent
+                  : theme.colors.foregroundMuted,
+              opacity:
+                (!isIgnored && generating) || showHoverInitCta
+                  ? 1
+                  : dateText || initialized || isIgnored
+                    ? 0.72
+                    : 0.48,
+            }}
+          >
+            {footerMetaText}
+          </Text>
+          {ignoreAction}
+        </View>
+      </Pressable>
+    );
+  }
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={tr(`打开 ${project.displayName} Repo Wiki`, `Open ${project.displayName} Repo Wiki`)}
+      accessibilityLabel={tr(
+        `打开 ${project.displayName} Repo Wiki`,
+        `Open ${project.displayName} Repo Wiki`,
+      )}
+      onHoverIn={() => setCardHovered(true)}
+      onHoverOut={() => setCardHovered(false)}
       onPress={onPress}
-      style={{
-        width: isList ? "100%" : "31.5%",
-        minWidth: isList ? undefined : 240,
-        flexGrow: isList ? 0 : 1,
-        maxWidth: isList ? undefined : 360,
-        padding: 16,
-        borderRadius: 12,
+      style={({ pressed }) => ({
+        flexGrow: 1,
+        minHeight: 106,
+        justifyContent: "space-between",
+        paddingHorizontal: 16,
+        paddingVertical: 15,
+        borderRadius: 11,
         borderWidth: 1,
-        borderColor: generating ? theme.colors.accent : theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        opacity: isIgnored ? 0.82 : 1,
-        gap: isList ? 10 : 18,
-      }}
+        borderColor: cardBorderColor,
+        backgroundColor:
+          pressed || cardHovered
+            ? theme.colors.surface2
+            : theme.colors.surface1,
+        opacity: isIgnored ? 0.84 : 1,
+        gap: 14,
+      })}
     >
-      {/* Top Row: Icon + Title + Stats */}
+      {/* Top Section: Top-aligned Icon + Title/Actions + Single-line Metadata */}
       <View
         style={{
           flexDirection: "row",
-          alignItems: "center",
+          alignItems: "flex-start",
           gap: 12,
         }}
       >
-        <View
-          style={{
-            width: 40,
-            height: 40,
-            borderRadius: 10,
-            backgroundColor: theme.colors.surface2,
-            borderWidth: 1,
-            borderColor: generating ? theme.colors.accent : theme.colors.border,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Icon
-            name={
-              isIgnored
-                ? "EyeOff"
-                : generating
-                  ? "Loader"
-                  : initialized
-                    ? "BookOpen"
-                    : "Folder"
-            }
-            size={18}
-            color={
-              isIgnored
-                ? theme.colors.foregroundMuted
-                : generating
-                  ? theme.colors.accent
-                  : initialized
-                    ? theme.colors.statusSuccess
-                    : theme.colors.foregroundMuted
-            }
-          />
+        <View style={iconBoxStyle}>
+          <Icon name={iconName} size={16} color={iconColor} />
         </View>
 
-        <View style={{ flex: 1, gap: 4 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
           <View
             style={{
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 6,
+              gap: 8,
+              minHeight: 20,
             }}
           >
-            <Text
-              numberOfLines={1}
-              style={{
-                flex: 1,
-                fontSize: 15,
-                fontWeight: "600",
-                color: theme.colors.foreground,
-              }}
-            >
-              {project.displayName}
-            </Text>
             <View
               style={{
+                flex: 1,
+                minWidth: 0,
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 4,
+                gap: 6,
               }}
             >
-              {project.isCustom && (
-                <>
-                  <View
-                    style={{
-                      paddingHorizontal: 6,
-                      paddingVertical: 1.5,
-                      borderRadius: 5,
-                      backgroundColor: theme.colors.surface2,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 10,
-                        color: theme.colors.foregroundMuted,
-                      }}
-                    >
-                      {tr("自定义", "Custom")}
-                    </Text>
-                  </View>
-                  {onRemoveCustom && (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={tr(`从大厅移除 ${project.displayName}`, `Remove ${project.displayName} from lobby`)}
-                      onPress={(e) => {
-                        e.stopPropagation?.();
-                        onRemoveCustom();
-                      }}
-                      style={{ padding: 3 }}
-                    >
-                      <Icon
-                        name="X"
-                        size={12}
-                        color={theme.colors.foregroundMuted}
-                      />
-                    </Pressable>
-                  )}
-                </>
-              )}
-              {onToggleIgnore && (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    isIgnored
-                      ? tr(`恢复 ${project.displayName}`, `Restore ${project.displayName}`)
-                      : tr(`忽略 ${project.displayName}`, `Ignore ${project.displayName}`)
-                  }
-                  disabled={isIgnorePending}
-                  onPress={(e) => {
-                    e.stopPropagation?.();
-                    onToggleIgnore();
-                  }}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 3,
-                    paddingHorizontal: 6,
-                    paddingVertical: 2,
-                    borderRadius: 5,
-                    borderWidth: 1,
-                    borderColor: isIgnored
-                      ? theme.colors.accent
-                      : theme.colors.border,
-                    backgroundColor: isIgnored
-                      ? `${theme.colors.accent}1a`
-                      : theme.colors.surface2,
-                    opacity: isIgnorePending ? 0.5 : 1,
-                  }}
-                >
-                  <Icon
-                    name={isIgnored ? "Eye" : "EyeOff"}
-                    size={11}
-                    color={
-                      isIgnored
-                        ? theme.colors.accent
-                        : theme.colors.foregroundMuted
-                    }
-                  />
-                  <Text
-                    style={{
-                      fontSize: 10.5,
-                      fontWeight: isIgnored ? "600" : "500",
-                      color: isIgnored
-                        ? theme.colors.accent
-                        : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {isIgnored ? tr("恢复", "Restore") : tr("忽略", "Ignore")}
-                  </Text>
-                </Pressable>
-              )}
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{
+                  flexShrink: 1,
+                  fontSize: 14,
+                  fontWeight: "600",
+                  lineHeight: 20,
+                  color: theme.colors.foreground,
+                }}
+              >
+                {project.displayName}
+              </Text>
+              {customTag}
             </View>
+            {ignoreAction}
           </View>
 
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 8,
-            }}
-          >
-            {isIgnored ? (
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 11.5,
-                  color: theme.colors.foregroundMuted,
-                  fontFamily: "monospace",
-                }}
-              >
-                {project.rootPath}
-              </Text>
-            ) : initialized ? (
-              <>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                  <Icon
-                    name="FileText"
-                    size={12}
-                    color={theme.colors.foregroundMuted}
-                  />
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      color: theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {total}
-                  </Text>
-                </View>
-                {summary?.plan &&
-                  (summary.plan.missing > 0 ||
-                    summary.plan.stale > 0 ||
-                    summary.plan.drifted > 0) && (
-                    <View
-                      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-                    >
-                      <Icon
-                        name="RefreshCw"
-                        size={11}
-                        color={theme.colors.statusWarning}
-                      />
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          color: theme.colors.statusWarning,
-                        }}
-                      >
-                        {summary.plan.missing +
-                          summary.plan.stale +
-                          summary.plan.drifted}{" "}
-                        {tr("待同步", "to sync")}
-                      </Text>
-                    </View>
-                  )}
-              </>
-            ) : (
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 12,
-                  color: theme.colors.foregroundMuted,
-                }}
-              >
-                {tr("点击初始化或扫描子目录 Wiki", "Click to initialize or scan sub-repos")}
-              </Text>
-            )}
-            {(subSpaceCount > 0 || compositeCount > 0) && (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 3,
-                  paddingHorizontal: 6,
-                  paddingVertical: 1.5,
-                  borderRadius: 5,
-                  backgroundColor: theme.colors.surface2,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                }}
-              >
-                <Icon
-                  name={compositeCount > 0 ? "Layers" : "GitBranch"}
-                  size={10}
-                  color={theme.colors.accent}
-                />
-                <Text
-                  style={{
-                    fontSize: 10.5,
-                    color: theme.colors.foregroundMuted,
-                  }}
-                >
-                  {tr(
-                    `含 ${Math.max(subSpaceCount, compositeCount)} 个子空间`,
-                    `${Math.max(subSpaceCount, compositeCount)} sub-spaces`,
-                  )}
-                </Text>
-              </View>
-            )}
-          </View>
+          {metadataRow}
         </View>
       </View>
 
-      {/* Bottom Row: Status Pill + Manual Push + Updated Date */}
+      {/* Bottom Footer: Clean open baseline, uniform height across rows */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 8,
+          minHeight: 24,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 5,
-              paddingHorizontal: 9,
-              paddingVertical: 3,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor:
-                !isIgnored && (generating || initialized)
-                  ? badgeColor
-                  : theme.colors.border,
-              backgroundColor: theme.colors.surface2,
-            }}
-          >
-            {!isIgnored && generating && (
-              <Icon name="Loader" size={11} color={badgeColor} />
-            )}
-            <Text
-              style={{
-                fontSize: 11.5,
-                fontWeight: "600",
-                color: badgeColor,
-              }}
-            >
-              {badgeLabel}
-            </Text>
-          </View>
-
-          {!isIgnored && initialized && onManualPush && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={tr(
-                `手动推送 ${project.displayName} 到 GitHub Pages`,
-                `Publish ${project.displayName} to GitHub Pages`,
-              )}
-              disabled={isPublishing}
-              onPress={(e) => {
-                e.stopPropagation?.();
-                onManualPush();
-              }}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.accent,
-                backgroundColor: `${theme.colors.accent}18`,
-                opacity: isPublishing ? 0.6 : 1,
-              }}
-            >
-              <Icon
-                name={isPublishing ? "Loader" : "UploadCloud"}
-                size={11}
-                color={theme.colors.accent}
-              />
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: "600",
-                  color: theme.colors.accent,
-                }}
-              >
-                {isPublishing ? tr("推送中", "Pushing") : tr("推送", "Push")}
-              </Text>
-            </Pressable>
-          )}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            flexShrink: 0,
+          }}
+        >
+          {statusIndicator}
+          {pushButton}
         </View>
 
         <Text
           numberOfLines={1}
           style={{
-            flexShrink: 1,
+            flex: 1,
+            minWidth: 0,
+            textAlign: "right",
             fontSize: 11.5,
+            fontWeight: showHoverInitCta ? "500" : "400",
             color:
-              !isIgnored && generating
+              (!isIgnored && generating) || showHoverInitCta
                 ? theme.colors.accent
                 : theme.colors.foregroundMuted,
+            opacity:
+              (!isIgnored && generating) || showHoverInitCta
+                ? 1
+                : dateText || initialized || isIgnored
+                  ? 0.72
+                  : 0.48,
           }}
         >
-          {isIgnored
-            ? tr("不参与扫描与智能体引用", "Excluded from Wiki & citations")
-            : generating
-              ? genLangLabel
-                ? tr(`${genLangLabel} · 正在生成`, `${genLangLabel} · Generating`)
-                : tr("正在生成中...", "Generating...")
-              : dateText
-                ? tr(`更新于 ${dateText}`, `Updated ${dateText}`)
-                : initialized
-                  ? tr("已就绪", "Ready")
-                  : tr("未初始化", "Not initialized")}
+          {footerMetaText}
         </Text>
       </View>
     </Pressable>
@@ -697,8 +1175,10 @@ export function WikiLobby({
 
   const [metaMap, setMetaMap] = useState<Record<string, ProjectMeta>>({});
   const [searchText, setSearchText] = useState("");
+  const [searchFocused, setSearchFocused] = useState(false);
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
+  const [gridWidth, setGridWidth] = useState(0);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [publishingRoot, setPublishingRoot] = useState<string | null>(null);
   const [ignoringRoot, setIgnoringRoot] = useState<string | null>(null);
@@ -707,6 +1187,18 @@ export function WikiLobby({
   const [dismissedUpgradeTag, setDismissedUpgradeTag] = useState<string | null>(null);
   const [customPathsInput, setCustomPathsInput] = useState("");
   const [customNameInput, setCustomNameInput] = useState("");
+  const [pathsFocused, setPathsFocused] = useState(false);
+  const [nameFocused, setNameFocused] = useState(false);
+
+  const palette = useMemo(() => createModalPalette(theme), [theme]);
+  const horizontalPadding = compact ? 16 : 36;
+
+  const handleGridLayout = useCallback((e: LayoutChangeEvent) => {
+    const next = Math.round(e.nativeEvent.layout.width);
+    if (next > 0) {
+      setGridWidth((prev) => (Math.abs(prev - next) >= 2 ? next : prev));
+    }
+  }, []);
 
   const rwikiStatusQuery = useQuery({
     queryKey: ["repowiki", "rwiki-status"],
@@ -1139,6 +1631,103 @@ export function WikiLobby({
       });
   }, [projects, ignoredProjects, projectAggMap, filterMode, searchText]);
 
+  const isListView = viewMode === "list" && !compact;
+  const gridColumns = useMemo(
+    () => getLobbyGridColumns(gridWidth, compact),
+    [gridWidth, compact],
+  );
+  const gridRows = useMemo(
+    () => chunkLobbyRows(filteredProjects, gridColumns),
+    [filteredProjects, gridColumns],
+  );
+
+  const filterTabs = useMemo(
+    () => [
+      {
+        key: "all" as const,
+        shortLabel: tr("全部", "All"),
+        count: counts.all,
+        label: tr(`全部 (${counts.all})`, `All (${counts.all})`),
+      },
+      {
+        key: "generated" as const,
+        shortLabel: tr("已生成", "Generated"),
+        count: counts.generated,
+        label: tr(`已生成 (${counts.generated})`, `Generated (${counts.generated})`),
+      },
+      {
+        key: "ungenerated" as const,
+        shortLabel: tr("未生成", "Not generated"),
+        count: counts.ungenerated,
+        label: tr(
+          `未生成 (${counts.ungenerated})`,
+          `Not generated (${counts.ungenerated})`,
+        ),
+      },
+      ...(counts.ignored > 0 || filterMode === "ignored"
+        ? [
+            {
+              key: "ignored" as const,
+              shortLabel: tr("已忽略", "Ignored"),
+              count: counts.ignored,
+              label: tr(
+                `已忽略 (${counts.ignored})`,
+                `Ignored (${counts.ignored})`,
+              ),
+            },
+          ]
+        : []),
+    ],
+    [counts, filterMode, tr],
+  );
+
+  const renderProjectCard = (project: ProjectMeta, showTopDivider?: boolean) => {
+    const agg = projectAggMap[project.rootPath];
+    const cardIgnored = filterMode === "ignored";
+    return (
+      <ProjectCard
+        key={project.key}
+        project={project}
+        summary={agg?.summary}
+        subSpaceCount={agg?.subSpaceCount ?? 0}
+        compositeCount={agg?.compositeCount ?? 0}
+        viewMode={viewMode}
+        compact={compact}
+        theme={theme}
+        isIgnored={cardIgnored}
+        showTopDivider={showTopDivider}
+        isPublishing={
+          publishPagesMutation.isPending && publishingRoot === project.rootPath
+        }
+        isIgnorePending={
+          toggleIgnoredMutation.isPending && ignoringRoot === project.rootPath
+        }
+        onPress={() => onSelectProject(project.rootPath, project.displayName)}
+        onRemoveCustom={
+          project.isCustom && project.customId
+            ? () => removeCustomProjectMutation.mutate(project.customId!)
+            : undefined
+        }
+        onToggleIgnore={() =>
+          toggleIgnoredMutation.mutate({
+            rootPath: project.rootPath,
+            displayName: project.displayName,
+            ignored: !cardIgnored,
+          })
+        }
+        onManualPush={
+          !cardIgnored
+            ? () =>
+                publishPagesMutation.mutate({
+                  rootPath: project.rootPath,
+                  displayName: project.displayName,
+                })
+            : undefined
+        }
+      />
+    );
+  };
+
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       {/* Invisible registrars to read ProjectMeta for each ProjectRef */}
@@ -1150,219 +1739,127 @@ export function WikiLobby({
         />
       ))}
 
-      {/* Top Search & Action Bar (Qoder Lobby style) */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "flex-end",
-          flexWrap: "wrap",
-          gap: 8,
-          paddingHorizontal: compact ? 14 : 24,
-          paddingVertical: 10,
-          borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
-        }}
-      >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={tr("刷新项目列表", "Refresh project list")}
-          disabled={isRefreshing || summariesQuery.isFetching}
-          onPress={() => void handleRefresh()}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 5,
-            height: 32,
-            paddingHorizontal: isRefreshing ? 10 : 8,
-            minWidth: 32,
-            borderRadius: 8,
-            backgroundColor: theme.colors.surface1,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            opacity: isRefreshing || summariesQuery.isFetching ? 0.6 : 1,
-          }}
-        >
-          <Icon
-            name={isRefreshing || summariesQuery.isFetching ? "Loader" : "RefreshCw"}
-            size={14}
-            color={theme.colors.foregroundMuted}
-          />
-          {isRefreshing && (
-            <Text style={{ fontSize: 11.5, color: theme.colors.foregroundMuted }}>
-              {tr("刷新中...", "Refreshing...")}
-            </Text>
-          )}
-        </Pressable>
-
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            paddingHorizontal: 10,
-            height: 32,
-            width: compact ? 190 : 250,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-          }}
-        >
-          <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
-          <TextInput
-            value={searchText}
-            onChangeText={setSearchText}
-            placeholder={tr("搜索 Repo Wiki 项目", "Search Repo Wiki projects")}
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={{
-              flex: 1,
-              fontSize: 12.5,
-              color: theme.colors.foreground,
-              paddingVertical: 0,
-            }}
-          />
-          {searchText.length > 0 && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={tr("清空搜索", "Clear search")}
-              onPress={() => setSearchText("")}
-            >
-              <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          )}
-        </View>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={tr("添加项目目录", "Add Project Folder")}
-          onPress={() => setAddProjectOpen(true)}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            height: 32,
-            paddingHorizontal: 10,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: theme.colors.accent,
-            backgroundColor: theme.colors.surface1,
-          }}
-        >
-          <Icon name="FolderPlus" size={14} color={theme.colors.accent} />
-          {!compact && (
-            <Text
-              style={{
-                fontSize: 12,
-                fontWeight: "600",
-                color: theme.colors.accent,
-              }}
-            >
-              {tr("添加项目目录", "Add Folder")}
-            </Text>
-          )}
-        </Pressable>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={tr("Provider 设置", "Provider Settings")}
-          onPress={onOpenSettings}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            height: 32,
-            paddingHorizontal: 10,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-          }}
-        >
-          <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
-          {!compact && (
-            <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
-              {tr("Provider 设置", "Provider Settings")}
-            </Text>
-          )}
-        </Pressable>
-      </View>
-
       <ScrollView
         style={{ flex: 1 }}
         contentContainerStyle={{
-          paddingHorizontal: compact ? 16 : 44,
-          paddingTop: compact ? 24 : 44,
+          paddingHorizontal: horizontalPadding,
+          paddingTop: compact ? 18 : 28,
           paddingBottom: 48,
-          maxWidth: 1120,
+          maxWidth: LOBBY_CONTENT_MAX_WIDTH,
           width: "100%",
           alignSelf: "center",
-          gap: 28,
+          gap: 18,
         }}
       >
-        {/* Hero Header */}
-        <View style={{ gap: 6 }}>
+        {/* Unified Page Header: Identity on Left, Primary Actions on Right */}
+        <View style={{ gap: 12 }}>
           <View
             style={{
               flexDirection: "row",
-              alignItems: "center",
+              alignItems: compact ? "flex-start" : "center",
+              justifyContent: "space-between",
               flexWrap: "wrap",
-              gap: 10,
+              gap: 12,
             }}
           >
-            <Text
-              style={{
-                fontSize: compact ? 22 : 26,
-                fontWeight: "700",
-                color: theme.colors.foreground,
-              }}
-            >
-              {tr("将代码转化为", "Turn your codebase into")}
-            </Text>
+            <View style={{ flex: 1, minWidth: 200, gap: 4 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 9,
+                }}
+              >
+                <View
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 8,
+                    backgroundColor: withAlpha(theme.colors.statusSuccess, 0.14),
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Icon
+                    name="BookOpen"
+                    size={15}
+                    color={theme.colors.statusSuccess}
+                  />
+                </View>
+                <Text
+                  style={{
+                    fontSize: compact ? 19 : 21,
+                    fontWeight: "700",
+                    letterSpacing: -0.3,
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  Repo Wiki
+                </Text>
+              </View>
+              <Text
+                style={{
+                  fontSize: 13,
+                  lineHeight: 18,
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
+                {tr(
+                  "将代码转化为涵盖技术栈与架构的知识库",
+                  "Turn your codebase into structured architecture & module docs",
+                )}
+              </Text>
+            </View>
+
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 6,
-                paddingHorizontal: 10,
-                paddingVertical: 4,
-                borderRadius: 8,
-                backgroundColor: theme.colors.surface2,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
+                gap: 8,
+                flexShrink: 0,
               }}
             >
-              <Icon name="BookOpen" size={18} color={theme.colors.statusSuccess} />
-              <Text
-                style={{
-                  fontSize: compact ? 20 : 24,
-                  fontWeight: "700",
-                  color: theme.colors.statusSuccess,
-                }}
-              >
-                Repo Wiki
-              </Text>
+              <HeaderActionButton
+                theme={theme}
+                icon={
+                  isRefreshing || summariesQuery.isFetching
+                    ? "Loader"
+                    : "RefreshCw"
+                }
+                label={isRefreshing ? tr("刷新中...", "Refreshing...") : undefined}
+                accessibilityLabel={tr("刷新项目列表", "Refresh project list")}
+                disabled={isRefreshing || summariesQuery.isFetching}
+                compact={compact}
+                onPress={() => void handleRefresh()}
+              />
+              <HeaderActionButton
+                theme={theme}
+                variant="primary"
+                icon="FolderPlus"
+                label={tr("添加项目目录", "Add Folder")}
+                accessibilityLabel={tr("添加项目目录", "Add Project Folder")}
+                compact={compact}
+                onPress={() => setAddProjectOpen(true)}
+              />
+              <HeaderActionButton
+                theme={theme}
+                icon="Settings"
+                label={tr("Provider 设置", "Provider Settings")}
+                accessibilityLabel={tr("Provider 设置", "Provider Settings")}
+                compact={compact}
+                onPress={onOpenSettings}
+              />
             </View>
           </View>
-          <Text
-            style={{
-              fontSize: compact ? 20 : 24,
-              fontWeight: "700",
-              color: theme.colors.foreground,
-            }}
-          >
-            {tr("涵盖技术栈与架构", "Covering architecture & modules")}
-          </Text>
+
           {rwikiMissing && (
             <View
               style={{
-                marginTop: 10,
                 padding: 14,
                 borderRadius: 10,
                 borderWidth: 1,
-                borderColor: theme.colors.statusWarning,
-                backgroundColor: theme.colors.surface1,
+                borderColor: withAlpha(theme.colors.statusWarning, 0.28),
+                backgroundColor: palette.warningSoftBg,
                 gap: 10,
               }}
             >
@@ -1391,7 +1888,13 @@ export function WikiLobby({
                       )}
                 </Text>
               </View>
-              <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+              <Text
+                style={{
+                  fontSize: 12,
+                  lineHeight: 18,
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
                 {tr(
                   "点击下方按钮将从 GitHub Releases 下载对应平台预编译包，并严格校验 checksums.txt 的 SHA-256（缺失或不匹配时自动中止；如需从 Go 源码安装，请前往「Provider 设置」单独确认）。",
                   "Click below to download the matching release archive from GitHub Releases with strict SHA-256 verification against checksums.txt (aborts if missing or invalid; for Go source install, open Provider Settings).",
@@ -1429,7 +1932,10 @@ export function WikiLobby({
                     {installMutation.isPending
                       ? tr("正在安装 rwiki...", "Installing rwiki...")
                       : rwikiStatus?.latestTag
-                        ? tr(`一键安装 ${rwikiStatus.latestTag}`, `Install ${rwikiStatus.latestTag}`)
+                        ? tr(
+                            `一键安装 ${rwikiStatus.latestTag}`,
+                            `Install ${rwikiStatus.latestTag}`,
+                          )
                         : tr("一键安装 rwiki", "Install rwiki")}
                   </Text>
                 </Pressable>
@@ -1447,7 +1953,7 @@ export function WikiLobby({
                     borderRadius: 8,
                     borderWidth: 1,
                     borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface2,
+                    backgroundColor: theme.colors.surface1,
                   }}
                 >
                   <Icon
@@ -1465,12 +1971,11 @@ export function WikiLobby({
           {!rwikiMissing && rwikiUpgradeAvailable && rwikiStatus && (
             <View
               style={{
-                marginTop: 10,
                 padding: 14,
                 borderRadius: 10,
                 borderWidth: 1,
-                borderColor: theme.colors.statusSuccess,
-                backgroundColor: theme.colors.surface1,
+                borderColor: withAlpha(theme.colors.statusSuccess, 0.28),
+                backgroundColor: palette.successSoftBg,
                 gap: 10,
               }}
             >
@@ -1525,7 +2030,10 @@ export function WikiLobby({
                   >
                     {installMutation.isPending
                       ? tr("正在升级 rwiki...", "Upgrading rwiki...")
-                      : tr(`一键升级至 ${rwikiStatus.latestTag}`, `Upgrade to ${rwikiStatus.latestTag}`)}
+                      : tr(
+                          `一键升级至 ${rwikiStatus.latestTag}`,
+                          `Upgrade to ${rwikiStatus.latestTag}`,
+                        )}
                   </Text>
                 </Pressable>
 
@@ -1539,10 +2047,12 @@ export function WikiLobby({
                     borderRadius: 8,
                     borderWidth: 1,
                     borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface2,
+                    backgroundColor: theme.colors.surface1,
                   }}
                 >
-                  <Text style={{ fontSize: 12.5, color: theme.colors.foregroundMuted }}>
+                  <Text
+                    style={{ fontSize: 12.5, color: theme.colors.foregroundMuted }}
+                  >
                     {tr("稍后", "Later")}
                   </Text>
                 </Pressable>
@@ -1551,7 +2061,7 @@ export function WikiLobby({
           )}
         </View>
 
-        {/* Filter Tabs + View Switcher */}
+        {/* Control Bar: Borderless Filter Tabs + Search + View Switcher */}
         <View
           style={{
             flexDirection: "row",
@@ -1559,6 +2069,9 @@ export function WikiLobby({
             justifyContent: "space-between",
             flexWrap: "wrap",
             gap: 10,
+            paddingBottom: 14,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
           }}
         >
           <View
@@ -1566,109 +2079,159 @@ export function WikiLobby({
               flexDirection: "row",
               alignItems: "center",
               flexWrap: "wrap",
-              gap: 6,
+              gap: 4,
             }}
           >
-            {(
-              [
-                { key: "all" as const, label: tr(`全部 (${counts.all})`, `All (${counts.all})`) },
-                { key: "generated" as const, label: tr(`已生成 (${counts.generated})`, `Generated (${counts.generated})`) },
-                { key: "ungenerated" as const, label: tr(`未生成 (${counts.ungenerated})`, `Not generated (${counts.ungenerated})`) },
-                ...(counts.ignored > 0 || filterMode === "ignored"
-                  ? [
-                      {
-                        key: "ignored" as const,
-                        label: tr(`已忽略 (${counts.ignored})`, `Ignored (${counts.ignored})`),
-                      },
-                    ]
-                  : []),
-              ]
-            ).map((tab) => {
-              const active = filterMode === tab.key;
-              return (
-                <Pressable
-                  key={tab.key}
-                  accessibilityRole="button"
-                  accessibilityLabel={tab.label}
-                  onPress={() => setFilterMode(tab.key)}
-                  style={{
-                    paddingHorizontal: 12,
-                    paddingVertical: 6,
-                    borderRadius: 8,
-                    backgroundColor: active
-                      ? theme.colors.surface2
-                      : "transparent",
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 13,
-                      fontWeight: active ? "600" : "400",
-                      color: active
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {tab.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
+            {filterTabs.map((tab) => (
+              <FilterTabButton
+                key={tab.key}
+                theme={theme}
+                label={tab.shortLabel}
+                count={tab.count}
+                accessibilityLabel={tab.label}
+                active={filterMode === tab.key}
+                onPress={() => setFilterMode(tab.key)}
+              />
+            ))}
           </View>
 
-          {!compact && (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              width: compact ? "100%" : undefined,
+            }}
+          >
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
+                gap: 7,
+                paddingHorizontal: 10,
+                height: 30,
+                flex: compact ? 1 : undefined,
+                width: compact ? undefined : 230,
                 borderRadius: 8,
                 borderWidth: 1,
-                borderColor: theme.colors.border,
+                borderColor: searchFocused
+                  ? withAlpha(theme.colors.accent, 0.5)
+                  : theme.colors.border,
                 backgroundColor: theme.colors.surface1,
-                padding: 2,
-                gap: 2,
               }}
             >
-              {(
-                [
-                  { mode: "grid", icon: "LayoutGrid", label: tr("网格视图", "Grid view") },
-                  { mode: "list", icon: "List", label: tr("列表视图", "List view") },
-                ] as const
-              ).map((item) => {
-                const active = viewMode === item.mode;
-                return (
-                  <Pressable
-                    key={item.mode}
-                    accessibilityRole="button"
-                    accessibilityLabel={item.label}
-                    onPress={() => setViewMode(item.mode)}
-                    style={{
-                      paddingHorizontal: 8,
-                      paddingVertical: 5,
-                      borderRadius: 6,
-                      backgroundColor: active
-                        ? theme.colors.surface2
-                        : "transparent",
-                    }}
-                  >
-                    <Icon
-                      name={item.icon}
-                      size={14}
-                      color={
-                        active
-                          ? theme.colors.foreground
-                          : theme.colors.foregroundMuted
-                      }
-                    />
-                  </Pressable>
-                );
-              })}
+              <Icon
+                name="Search"
+                size={13}
+                color={
+                  searchFocused
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              <TextInput
+                value={searchText}
+                onChangeText={setSearchText}
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => setSearchFocused(false)}
+                placeholder={tr(
+                  "搜索 Repo Wiki 项目",
+                  "Search Repo Wiki projects",
+                )}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  fontSize: 12.5,
+                  color: theme.colors.foreground,
+                  paddingVertical: 0,
+                }}
+              />
+              {searchText.length > 0 && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={tr("清空搜索", "Clear search")}
+                  onPress={() => setSearchText("")}
+                  style={{ padding: 2 }}
+                >
+                  <Icon
+                    name="X"
+                    size={12}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </Pressable>
+              )}
             </View>
-          )}
+
+            {!compact && (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  height: 30,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  padding: 2,
+                  gap: 2,
+                }}
+              >
+                {(
+                  [
+                    {
+                      mode: "grid",
+                      icon: "LayoutGrid",
+                      label: tr("网格视图", "Grid view"),
+                    },
+                    {
+                      mode: "list",
+                      icon: "List",
+                      label: tr("列表视图", "List view"),
+                    },
+                  ] as const
+                ).map((item) => {
+                  const active = viewMode === item.mode;
+                  return (
+                    <Pressable
+                      key={item.mode}
+                      accessibilityRole="button"
+                      accessibilityLabel={item.label}
+                      onPress={() => setViewMode(item.mode)}
+                      style={({ pressed }) => ({
+                        width: 28,
+                        height: 24,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        borderRadius: 6,
+                        backgroundColor: active
+                          ? theme.colors.surface2
+                          : pressed
+                            ? withAlpha(theme.colors.foreground, 0.05)
+                            : "transparent",
+                      })}
+                    >
+                      <Icon
+                        name={item.icon}
+                        size={13.5}
+                        color={
+                          active
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted
+                        }
+                      />
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+          </View>
         </View>
 
         {/* Project Cards */}
-        {filterMode !== "ignored" && summariesQuery.isLoading && projects.length > 0 ? (
+        {filterMode !== "ignored" &&
+        summariesQuery.isLoading &&
+        projects.length > 0 ? (
           <View style={{ paddingVertical: 32 }}>
             <Loading />
           </View>
@@ -1676,7 +2239,7 @@ export function WikiLobby({
           <View
             style={{
               padding: 36,
-              borderRadius: 12,
+              borderRadius: 11,
               borderWidth: 1,
               borderColor: theme.colors.border,
               backgroundColor: theme.colors.surface1,
@@ -1686,7 +2249,7 @@ export function WikiLobby({
           >
             <Icon
               name={filterMode === "ignored" ? "EyeOff" : "BookOpen"}
-              size={26}
+              size={24}
               color={theme.colors.foregroundMuted}
             />
             <Text
@@ -1699,10 +2262,19 @@ export function WikiLobby({
               {filterMode === "ignored"
                 ? tr("当前没有已忽略的 Workspace", "No ignored workspaces")
                 : allProjects.length === 0
-                  ? tr("当前 Paseo 还没有打开任何项目", "No projects open in Paseo yet")
+                  ? tr(
+                      "当前 Paseo 还没有打开任何项目",
+                      "No projects open in Paseo yet",
+                    )
                   : projects.length === 0 && ignoredProjects.length > 0
-                    ? tr("所有项目都已被忽略", "All projects are currently ignored")
-                    : tr("没有匹配的 Repo Wiki 项目", "No matching Repo Wiki projects")}
+                    ? tr(
+                        "所有项目都已被忽略",
+                        "All projects are currently ignored",
+                      )
+                    : tr(
+                        "没有匹配的 Repo Wiki 项目",
+                        "No matching Repo Wiki projects",
+                      )}
             </Text>
             <Text style={{ fontSize: 12.5, color: theme.colors.foregroundMuted }}>
               {filterMode === "ignored"
@@ -1726,64 +2298,65 @@ export function WikiLobby({
                       )}
             </Text>
           </View>
-        ) : (
+        ) : isListView ? (
           <View
             style={{
-              flexDirection: viewMode === "list" || compact ? "column" : "row",
-              flexWrap: viewMode === "list" || compact ? "nowrap" : "wrap",
-              gap: 14,
+              borderRadius: 11,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              overflow: "hidden",
             }}
           >
-            {filteredProjects.map((project) => {
-              const agg = projectAggMap[project.rootPath];
-              const cardIgnored = filterMode === "ignored";
-              return (
-                <ProjectCard
-                  key={project.key}
-                  project={project}
-                  summary={agg?.summary}
-                  subSpaceCount={agg?.subSpaceCount ?? 0}
-                  compositeCount={agg?.compositeCount ?? 0}
-                  viewMode={viewMode}
-                  compact={compact}
-                  theme={theme}
-                  isIgnored={cardIgnored}
-                  isPublishing={
-                    publishPagesMutation.isPending &&
-                    publishingRoot === project.rootPath
-                  }
-                  isIgnorePending={
-                    toggleIgnoredMutation.isPending &&
-                    ignoringRoot === project.rootPath
-                  }
-                  onPress={() =>
-                    onSelectProject(project.rootPath, project.displayName)
-                  }
-                  onRemoveCustom={
-                    project.isCustom && project.customId
-                      ? () =>
-                          removeCustomProjectMutation.mutate(project.customId!)
-                      : undefined
-                  }
-                  onToggleIgnore={() =>
-                    toggleIgnoredMutation.mutate({
-                      rootPath: project.rootPath,
-                      displayName: project.displayName,
-                      ignored: !cardIgnored,
-                    })
-                  }
-                  onManualPush={
-                    !cardIgnored
-                      ? () =>
-                          publishPagesMutation.mutate({
-                            rootPath: project.rootPath,
-                            displayName: project.displayName,
-                          })
-                      : undefined
-                  }
-                />
-              );
-            })}
+            {filteredProjects.map((project, idx) =>
+              renderProjectCard(project, idx > 0),
+            )}
+          </View>
+        ) : (
+          <View
+            onLayout={handleGridLayout}
+            style={{ gap: LOBBY_GRID_GAP }}
+          >
+            {gridRows.map((row, rowIndex) => (
+              <View
+                key={`row-${rowIndex}-${row[0]?.key ?? rowIndex}`}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "stretch",
+                  gap: LOBBY_GRID_GAP,
+                }}
+              >
+                {/* Zero-padding/zero-border slots keep every column identical in width across full and partial rows */}
+                {row.map((project) => (
+                  <View
+                    key={project.key}
+                    style={{
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      flexBasis: 0,
+                      minWidth: 0,
+                    }}
+                  >
+                    {renderProjectCard(project)}
+                  </View>
+                ))}
+                {row.length < gridColumns
+                  ? Array.from({ length: gridColumns - row.length }).map(
+                      (_, spacerIdx) => (
+                        <View
+                          key={`spacer-${rowIndex}-${spacerIdx}`}
+                          style={{
+                            flexGrow: 1,
+                            flexShrink: 1,
+                            flexBasis: 0,
+                            minWidth: 0,
+                          }}
+                        />
+                      ),
+                    )
+                  : null}
+              </View>
+            ))}
           </View>
         )}
       </ScrollView>
@@ -1795,12 +2368,12 @@ export function WikiLobby({
         onOpenChange={setAddProjectOpen}
       >
         <Modal.Content>
-          <View style={{ gap: 12 }}>
+          <View style={{ gap: 14 }}>
             <Text
               style={{
                 fontSize: 12.5,
                 color: theme.colors.foregroundMuted,
-                lineHeight: 18,
+                lineHeight: 19,
               }}
             >
               {tr(
@@ -1817,27 +2390,27 @@ export function WikiLobby({
                   color: theme.colors.foreground,
                 }}
               >
-                {tr("项目目录路径（每行一个绝对路径）", "Project directory paths (one absolute path per line)")}
+                {tr(
+                  "项目目录路径（每行一个绝对路径）",
+                  "Project directory paths (one absolute path per line)",
+                )}
               </Text>
               <TextInput
                 value={customPathsInput}
                 onChangeText={setCustomPathsInput}
+                onFocus={() => setPathsFocused(true)}
+                onBlur={() => setPathsFocused(false)}
                 multiline
-                placeholder={"/Users/you/projects/my-workspace\n/Users/you/projects/another-app"}
+                placeholder={
+                  "/Users/you/projects/my-workspace\n/Users/you/projects/another-app"
+                }
                 placeholderTextColor={theme.colors.foregroundMuted}
-                style={{
-                  minHeight: 76,
-                  paddingHorizontal: 10,
-                  paddingVertical: 8,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  color: theme.colors.foreground,
-                  fontSize: 12.5,
-                  fontFamily: "monospace",
-                  textAlignVertical: "top",
-                }}
+                style={getModalInputStyle(theme, {
+                  multiline: true,
+                  mono: true,
+                  focused: pathsFocused,
+                  minHeight: 78,
+                })}
               />
             </View>
 
@@ -1849,23 +2422,24 @@ export function WikiLobby({
                   color: theme.colors.foreground,
                 }}
               >
-                {tr("自定义显示名称（可选，仅单路径生效）", "Custom display name (optional, single path only)")}
+                {tr(
+                  "自定义显示名称（可选，仅单路径生效）",
+                  "Custom display name (optional, single path only)",
+                )}
               </Text>
               <TextInput
                 value={customNameInput}
                 onChangeText={setCustomNameInput}
-                placeholder={tr("留空则默认使用目录名", "Leave empty to use folder name")}
+                onFocus={() => setNameFocused(true)}
+                onBlur={() => setNameFocused(false)}
+                placeholder={tr(
+                  "留空则默认使用目录名",
+                  "Leave empty to use folder name",
+                )}
                 placeholderTextColor={theme.colors.foregroundMuted}
-                style={{
-                  height: 36,
-                  paddingHorizontal: 10,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  color: theme.colors.foreground,
-                  fontSize: 12.5,
-                }}
+                style={getModalInputStyle(theme, {
+                  focused: nameFocused,
+                })}
               />
             </View>
 
@@ -1874,21 +2448,25 @@ export function WikiLobby({
                 flexDirection: "row",
                 justifyContent: "flex-end",
                 gap: 8,
-                paddingTop: 4,
+                paddingTop: 6,
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
               }}
             >
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={tr("取消", "Cancel")}
                 onPress={() => setAddProjectOpen(false)}
-                style={{
+                style={({ pressed }) => ({
                   paddingHorizontal: 14,
                   paddingVertical: 8,
                   borderRadius: 8,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                }}
+                  backgroundColor: pressed
+                    ? theme.colors.surface2
+                    : theme.colors.surface1,
+                })}
               >
                 <Text
                   style={{ fontSize: 12.5, color: theme.colors.foreground }}

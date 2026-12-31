@@ -1,6 +1,6 @@
 {
   "name": "paseo-plugin-repowiki",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "type": "module",
   "description": "Paseo plugin for browsing, searching, verifying, and generating RepoWiki (.rwiki) knowledge across projects and workspaces.",
   "license": "MIT",
